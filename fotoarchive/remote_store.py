@@ -129,9 +129,12 @@ class Store:
             self.db.execute('UPDATE blobs SET used=? WHERE id=?',(time.time(),blob))
         return key
 
-    def take(self, session):
+    def take(self, session, search_only=False):
         with self.lock, self.db:
-            row = self.db.execute("SELECT * FROM jobs WHERE session=? AND status='queued' ORDER BY updated LIMIT 1",(session,)).fetchone()
+            condition = " AND stages=?" if search_only else ""
+            args = [session, json.dumps({'embedding': EMBED_VERSION})] if search_only else [session]
+            row = self.db.execute("SELECT * FROM jobs WHERE session=? AND status='queued'"+
+                condition+" ORDER BY updated LIMIT 1",args).fetchone()
             if not row:
                 return None
             self.db.execute("UPDATE jobs SET status='running' WHERE id=?",(row['id'],))

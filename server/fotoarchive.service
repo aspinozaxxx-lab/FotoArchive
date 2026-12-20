@@ -8,23 +8,27 @@ User=fotoarchive
 Group=fotoarchive
 WorkingDirectory=/opt/fotoarchive/app
 Environment=PYTHONUNBUFFERED=1
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=OMP_NUM_THREADS=4
+Environment=MKL_NUM_THREADS=4
+Environment=OPENCV_FOR_THREADS_NUM=4
 Environment=PYTHONPATH=/opt/fotoarchive/app
 Environment=HF_HOME=/data/fotoarchive/runtime/video-torch/hf-cache
 Environment=TORCH_HOME=/data/fotoarchive/runtime/video-torch/torch-cache
 Environment=XDG_CACHE_HOME=/data/fotoarchive/runtime/video-torch/cache
 Environment=CUDA_CACHE_PATH=/data/fotoarchive/runtime/video-torch/cache
 Environment=LD_LIBRARY_PATH=/data/fotoarchive/runtime/b11009/cudart-llama-b11009-bin-ubuntu-cuda-12.8-x64
-ExecStart=/opt/fotoarchive/venv/bin/python -m fotoarchive.remote_service --data /data/fotoarchive --token-file /data/fotoarchive/service-token --passive-pids 3206,4807
-Restart=on-failure
+ExecStart=/opt/fotoarchive/venv/bin/python -m fotoarchive.remote_service --data /data/fotoarchive --token-file /data/fotoarchive/service-token
+Restart=always
 RestartSec=5
 TimeoutStopSec=5
 KillMode=control-group
 LimitCORE=0
 UMask=0077
 Nice=10
-CPUQuota=800%
+CPUQuota=1200%
 MemoryMax=40G
-TasksMax=256
+TasksMax=512
 IOWeight=10
 NoNewPrivileges=true
 PrivateTmp=true

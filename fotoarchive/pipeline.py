@@ -15,7 +15,8 @@ class ProcessingPipeline:
     def __init__(self, engine):
         self.engine, self.catalog = engine, engine.catalog
         self.cpu = PreparationPool(self.catalog, engine.emit)
-        self.inputs = EmbeddingInputs(engine)
+        self.inputs = EmbeddingInputs(engine, workers=min(6, self.cpu.workers))
+        self.search_first = False
         self.inventory = SourceInventory(self.catalog, engine.emit)
         self.captions = CaptionJobs(engine)
         from .video_jobs import VideoJobs
@@ -163,10 +164,45 @@ class ProcessingPipeline:
             self.library_check.flush()
         return count
 
+    def schedule(self, interactive=False):
+        self.scan_tick()
+        self.cpu.fill()
+        cfg = self.engine.cfg
+        if cfg.local_enabled:
+            self.inputs.fill()
+        # A failed metadata job or the legacy frame rows of an AV job cannot
+        # produce a photo embedding. Neither should hold up the whole archive.
+        priority = bool(self.scanning or self.cpu.pending or self.inputs.pending or
+            (self.remote and self.remote.search_pending) or
+            (not cfg.local_enabled and cfg.remote_enabled and self.catalog.db.execute("""
+                SELECT 1 FROM jobs j INDEXED BY jobs_ready JOIN assets a ON a.id=j.asset_id
+                WHERE j.status='pending' AND j.stage='embedding' AND a.present=1
+                AND a.version=j.file_version AND a.metadata_ready=1 AND a.media_kind='photo'
+                LIMIT 1""").fetchone()))
+        if priority and not self.search_first:
+            self.videos.cancel()
+            self.captions.cancel()
+        if priority or self.search_first:
+            # Drain even the last short batch before starting background work.
+            if not priority or (not self.inputs.pending and self.engine.processed_since_flush):
+                self.engine.index.start_flush()
+                priority = priority or self.engine.index.writing is not None
+                if not priority:
+                    self.engine.processed_since_flush = 0
+        self.search_first = priority
+        if self.remote:
+            self.remote.fill(priority)
+        if cfg.local_enabled and not interactive and not priority:
+            if not self.videos.fill() and not self.videos.pending:
+                self.videos.release()
+                self.captions.fill()
+
     def process_gpu(self):
         # DirectML sessions stay on their owner thread. One independent Vulkan
         # description runs concurrently, without queuing ahead of user requests.
         for _ in self.GPU_STAGES:
+            if self.search_first:
+                self.gpu_stage, self.gpu_remaining = 0, self.GPU_STAGES[0][1]
             stage, _ = self.GPU_STAGES[self.gpu_stage]
             unfinished = [future for future in self.cpu.pending if not future.done()]
             job = (self.engine.process_embedding_batch(min(4, self.gpu_remaining))
@@ -181,13 +217,14 @@ class ProcessingPipeline:
             if not job or not self.gpu_remaining:
                 self.gpu_stage = (self.gpu_stage+1) % len(self.GPU_STAGES)
                 self.gpu_remaining = self.GPU_STAGES[self.gpu_stage][1]
-            if job:
+            if job or self.search_first:
                 return job
         return None
 
     def status(self):
         check = self.library_check.status() if self.library_check else self.check_status
         return self.cpu.status() | {'scanning':self.scanning,'gpu_stage':self.last_gpu_stage,
+                                   'search_first':self.search_first,
                                    'gpu_completed':self.gpu_completed,
                                    'cpu_completed_during_gpu':self.cpu_completed_during_gpu,
                                    'gpu_jobs_during_scan':self.gpu_jobs_during_scan,

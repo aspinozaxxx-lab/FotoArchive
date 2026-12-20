@@ -1,5 +1,6 @@
 """Local video process: DirectML retrieval/faces + Vulkan audiovisual captions."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -40,16 +41,24 @@ def gpu_proof(name, session, provider):
 
 def analyze(data, embedder, faces, describe, people):
     times = data.metadata['requested_times_ms']
-    batches = [faces.process_pil(image,detail=True) for image in data.images]
-    labelled, bindings = label_people(data.images, batches, times, people)
-    caption = describe(data, labelled, bindings, batches)
+    def prepare(image):
+        return embedder.prepare_pil(image), image_text(image)
+
+    # Keep model sessions on their owner thread. CPU resizing and WebP
+    # compression overlap face detection and audiovisual inference.
+    with ThreadPoolExecutor(max_workers=4, thread_name_prefix='frame-input') as pool:
+        inputs = [pool.submit(prepare,image) for image in data.images]
+        batches = [faces.process_pil(image,detail=True) for image in data.images]
+        labelled, bindings = label_people(data.images, batches, times, people)
+        caption = describe(data, labelled, bindings, batches)
+        pixels, thumbnails = zip(*(future.result() for future in inputs))
     vectors = []
     for start in range(0, len(data.images), 4):
-        vectors.extend(embedder.prepared_images([embedder.prepare_pil(image) for image in data.images[start:start+4]]))
+        vectors.extend(embedder.prepared_images(pixels[start:start+4]))
     vector = np.mean(vectors, axis=0)
     vector /= np.linalg.norm(vector)
     records = [dict(timestamp_ms=timestamp, vector=vec.tolist(), faces=[encode_face(face) for face in found],
-                    thumbnail=image_text(image)) for timestamp, vec, found, image in zip(times, vectors, batches, data.images)]
+                    thumbnail=thumb) for timestamp, vec, found, thumb in zip(times, vectors, batches, thumbnails)]
     return dict(caption=caption, bindings=bindings, vector=vector.tolist(), frames=records,
                 audio_used=data.has_audio, model='MiniCPM-o 4.5:'+VIDEO_OMNI_REV)
 

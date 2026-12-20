@@ -501,12 +501,13 @@ class Catalog:
         from .video_archive import pipeline_version
         result = dict(self.db.execute("""SELECT count(*) total,sum(metadata_ready) metadata,
           sum(embed_version=?) embeddings,sum(caption_version=? OR (media_kind='video' AND caption_version=?)) captions,
-          sum(metadata_ready=1 AND captured_at IS NULL) unknown_dates FROM assets WHERE present=1""", (EMBED_VERSION, CAPTION_VERSION,pipeline_version(self.cfg))).fetchone())
+          sum(face_version=?) faces,sum(geo_version=?) locations,
+          sum(metadata_ready=1 AND captured_at IS NULL) unknown_dates FROM assets NOT INDEXED WHERE present=1""",
+          (EMBED_VERSION, CAPTION_VERSION,pipeline_version(self.cfg), FACE_VERSION, GEO_VERSION)).fetchone())
         result = {k: v or 0 for k, v in result.items()}
         result["errors"] = self.db.execute("SELECT count(*) FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.status='error' AND a.present=1").fetchone()[0]
         result["pending"] = self.db.execute("SELECT count(*) FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.status IN ('pending','running') AND a.present=1 AND j.file_version=a.version").fetchone()[0]
         result["outbox"] = self.db.execute("SELECT count(*) FROM outbox").fetchone()[0]
-        result["faces"], result["locations"] = self.db.execute("SELECT coalesce(sum(face_version=?),0),coalesce(sum(geo_version=?),0) FROM assets WHERE present=1", (FACE_VERSION, GEO_VERSION)).fetchone()
         result['video_frames'] = {row['stage']: row['n'] for row in self.db.execute("SELECT j.stage,count(*) n FROM unit_jobs j JOIN units u ON u.id=j.unit_id JOIN assets a ON a.id=u.asset_id WHERE j.status='done' AND a.present=1 AND j.file_version=a.version GROUP BY j.stage")}
         result['video_frames']['total'] = self.db.execute("SELECT count(*) FROM units u JOIN assets a ON a.id=u.asset_id WHERE u.kind='frame' AND a.present=1").fetchone()[0]
         result['video_segments'] = dict(self.db.execute('''SELECT count(*) total,

@@ -260,6 +260,61 @@ class Engine:
             cleanup.callback(self.pipeline.close)
 
 
+class ProgressReader:
+    """One consistent read snapshot at a time, independently of job dispatch."""
+    def __init__(self, catalog, shutdown):
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='progress')
+        self.shutdown = shutdown
+        self.pending = None
+        saved = catalog.state('startup_status', {})
+        self.stats = saved.get('stats', {})
+        self.counts = saved.get('inventory', {}).get('counts', {})
+        self.revision = catalog.state('source_inventory', {}).get('completed_at')
+
+    def read(self, cfg, ready):
+        import sqlite3
+        from .inventory import SourceInventory
+        reader = Catalog.open_reader(cfg)
+        try:
+            reader.db.execute('PRAGMA cache_size=-98304')
+            reader.db.execute('PRAGMA mmap_size=2147418112')
+            reader.db.set_progress_handler(lambda: int(self.shutdown.is_set()), 10000)
+            reader.db.execute('BEGIN')
+            revision = reader.state('source_inventory', {}).get('completed_at')
+            return reader.stats(), SourceInventory.counts(reader.db) if ready else {}, revision
+        except sqlite3.OperationalError:
+            if not self.shutdown.is_set():
+                import logging
+                logging.getLogger(__name__).exception('Catalogue progress read failed')
+        finally:
+            reader.close()
+
+    def snapshot(self, inventory):
+        from dataclasses import replace
+        if self.pending and self.pending.done():
+            result = self.pending.result()
+            self.pending = None
+            if result:
+                self.stats, self.counts, self.revision = result
+        if self.pending is None:
+            self.pending = self.pool.submit(self.read,replace(inventory.cfg),inventory.phase=='ready')
+            if not self.stats:
+                # A brand-new catalogue can usually deliver exact initial counts.
+                try:
+                    result = self.pending.result(timeout=.025)
+                    self.pending = None
+                    if result:
+                        self.stats, self.counts, self.revision = result
+                except TimeoutError:
+                    pass
+        counts = self.counts if self.revision == inventory.saved.get('completed_at') else {}
+        return self.stats, inventory.status(counts=counts)
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
 def worker_main(data_dir, commands, events, shutdown, interactive_state=None, remote_lifetime=None):
     """One owner for DB/index writes and GPU sessions; UI never runs inference."""
     cfg = Settings.load(data_dir)
@@ -276,6 +331,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 events.put(event)
 
     engine = None
+    progress = None
     from .search_history import SearchHistory
     search_history = SearchHistory()
     try:
@@ -283,6 +339,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
         from .orientation_engine import OrientationService
         orientation = OrientationService(engine)
         pipeline = engine.pipeline
+        progress = ProgressReader(engine.catalog, shutdown)
         if remote_lifetime is not None:
             from .remote_jobs import RemoteJobs
             pipeline.remote = RemoteJobs(engine,lambda: not shutdown.is_set() and
@@ -589,16 +646,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 context = None
             if not paused:
                 try:
-                    pipeline.scan_tick()
-                    pipeline.cpu.fill()
-                    if pipeline.remote:
-                        pipeline.remote.fill()
-                    if cfg.local_enabled:
-                        pipeline.inputs.fill()
-                    if cfg.local_enabled and not checking and reviewing is None:
-                        if not pipeline.videos.fill() and not pipeline.videos.pending:
-                            pipeline.videos.release()
-                            pipeline.captions.fill()
+                    pipeline.schedule(interactive=bool(checking) or reviewing is not None)
                 except Exception as exc:
                     pipeline.cpu.cancel()
                     pipeline.inputs.cancel()
@@ -677,12 +725,16 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 engine.index.maintain()
                 maintenance_needed = False
             if time.monotonic() - last_status > 1:
-                status = {"type": "status", "stats": engine.catalog.stats(), "paused": paused,
+                stats, inventory = progress.snapshot(pipeline.inventory)
+                last_status = time.monotonic()
+                if not stats:
+                    continue
+                status = {"type": "status", "stats": stats, "paused": paused,
                       "processing_metrics":engine.metrics.snapshot(),
                       "local_enabled":cfg.local_enabled,"remote_enabled":cfg.remote_enabled,
                       "video_model":cfg.video_model,
                       "scanning":pipeline.scanning, "scan":pipeline.scan_state,"pipeline":pipeline.status(),
-                      "inventory": pipeline.inventory.status()}
+                      "inventory": inventory}
                 emit(status)
                 if time.monotonic() - last_saved_status > 10:
                     # Persist counts, not live GPU/queue telemetry from this run.
@@ -690,10 +742,11 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                         ('stats', 'paused', 'inventory', 'local_enabled', 'remote_enabled')})
                     last_saved_status = time.monotonic()
                 emit({'type':'orientation_progress','stats':orientation.store.stats()})
-                last_status = time.monotonic()
     except Exception as exc:
         emit({"type": "fatal", "message": str(exc), "traceback": traceback.format_exc()})
     finally:
         search_history.close()
+        if progress:
+            progress.close()
         if engine:
             engine.close()

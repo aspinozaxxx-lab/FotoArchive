@@ -98,6 +98,31 @@ def test_cancelling_during_preparation_never_submits_old_generation(transport_pa
     finally:release.set()
 
 
+def test_search_results_overtake_full_background_poll_window(transport_pair,tmp_path):
+    from fotoarchive.config import EMBED_VERSION
+    transport,supervisor=transport_pair
+    session=transport.session_id
+    with transport.pending_lock:
+        for i in range(150):
+            data=pack(str(i).encode())
+            supervisor.store.put(digest(data),data)
+            transport.pending[i]=supervisor.store.submit(session,digest(data),{'caption':CAPTION_VERSION})
+    transport.search_only=True
+    wait_until(lambda:supervisor.search_only,timeout=5)
+    path=tmp_path/'new.jpg'
+    Image.new('RGB',(100,80),'blue').save(path)
+    info=path.stat()
+    transport.queue.put((151,dict(path=str(path),mtime_ns=info.st_mtime_ns,size=info.st_size),
+                         {'embedding':EMBED_VERSION}))
+    wait_until(lambda:151 in transport.pending)
+    current=supervisor.store.take(session,True)
+    assert current['id']==transport.pending[151]
+    supervisor.store.finish(current['id'],dict(stages={'embedding':[1]},errors={}))
+    serial,reply,error=transport.results.get(timeout=3)
+    assert serial==151 and not error and reply['key']==current['id']
+    assert supervisor.store.stats(session)['queued']==150
+
+
 def test_prepared_bytes_are_bounded_while_upload_is_blocked(transport_pair,monkeypatch):
     transport,_=transport_pair
     release=threading.Event()

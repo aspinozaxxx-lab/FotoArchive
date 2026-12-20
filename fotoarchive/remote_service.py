@@ -18,13 +18,19 @@ from .remote_store import Store
 LEASE_SECONDS = 20
 
 
-def gpu_state(owned_group=None, passive_pids=()):
+# Resident services can restart. PID reuse must never exempt a training job.
+BACKGROUND_MIB = {'tritonserver': 1024, 'sunshine': 768, 'steamwebhelper': 128}
+
+
+def gpu_state(owned_group=None):
     def query(kind, columns):
         result = subprocess.run(['nvidia-smi',f'--query-{kind}={columns}','--format=csv,noheader,nounits'],
                                 capture_output=True,text=True,timeout=3,check=True)
         return [line.split(', ') for line in result.stdout.strip().splitlines() if line.strip()]
     gpu = query('gpu','utilization.gpu,memory.used,memory.total')[0]
     foreign = []
+    background = []
+    resident_mb = 0
     for pid, name, memory in query('compute-apps','pid,process_name,used_memory'):
         pid = int(pid)
         try:
@@ -32,21 +38,25 @@ def gpu_state(owned_group=None, passive_pids=()):
                 continue
         except ProcessLookupError:
             continue
-        # Only the two explicitly inventoried small resident services may stay.
-        # A different/new process always takes priority, even before high load.
-        if pid in passive_pids and float(memory) < 1024:
-            continue
-        foreign.append(dict(pid=pid,memory_mb=float(memory)))
-    return dict(utilization=int(gpu[0]),memory_mb=int(gpu[1]),total_mb=int(gpu[2]),foreign=foreign)
+        name, mb = Path(name).name, float(memory)
+        record = dict(pid=pid, name=name, memory_mb=mb)
+        if 0 <= mb < BACKGROUND_MIB.get(name, 0) and resident_mb + mb <= 2560:
+            resident_mb += mb
+            background.append(record)
+        else:
+            foreign.append(record)
+    return dict(utilization=int(gpu[0]),memory_mb=int(gpu[1]),total_mb=int(gpu[2]),
+                foreign=foreign,background=background)
 
 
 class Supervisor:
-    def __init__(self, directory, passive_pids=(), clock=time.monotonic, probe=gpu_state):
+    def __init__(self, directory, clock=time.monotonic, probe=gpu_state):
         self.directory = Path(directory)
         self.store = Store(self.directory/'cache')
-        self.passive_pids, self.clock, self.probe = passive_pids, clock, probe
+        self.clock, self.probe = clock, probe
         self.lock = threading.RLock()
         self.session = ''
+        self.search_only = False
         self.deadline = 0
         self.state = 'disconnected'
         self.gpu = {}
@@ -62,13 +72,14 @@ class Supervisor:
         self.wake = threading.Event()
         self.next_probe = 0
 
-    def lease(self, session, active):
+    def lease(self, session, active, search_only=False):
         if not isinstance(session,str) or not 16 <= len(session) <= 80 or not isinstance(active,bool):
             raise ValueError('Invalid lease')
         with self.lock:
             if self.session != session and self.clock() < self.deadline:
                 raise ValueError('Another app session is connected')
             self.session = session
+            self.search_only = bool(search_only)
             self.store.active_session = session if active else ''
             self.deadline = self.clock()+LEASE_SECONDS if active else 0
             self.wake.set()
@@ -134,7 +145,7 @@ class Supervisor:
                 return
             try:
                 if now>=self.next_probe:
-                    self.gpu = self.probe(self.worker.pid if self.worker else None,self.passive_pids)
+                    self.gpu = self.probe(self.worker.pid if self.worker else None)
                     self.next_probe = now+1
             except Exception:
                 self.stop()
@@ -151,22 +162,35 @@ class Supervisor:
             while not self.messages.empty():
                 pid, result = self.messages.get_nowait()
                 if self.worker and pid == self.worker.pid and self.current and result['id'] == self.current['id']:
-                    self.store.finish(result['id'], result)
-                    if self.store.outcome(self.current['stages'],result)=='complete':
-                        self.completions.append(now)
+                    results = result.get('batch', [result])
+                    jobs = self.current.get('batch', [self.current])
+                    if [r['id'] for r in results] != [j['id'] for j in jobs]:
+                        raise ValueError('Incomplete GPU batch')
+                    for item in results:
+                        self.store.finish(item['id'], item)
+                        if self.store.outcome(self.current['stages'],item)=='complete':
+                            self.completions.append(now)
+                        self.completed += bool(item.get('stages'))
                     self.current = None
-                    self.completed += bool(result.get('stages'))
                     self.idle_since = now
-                    self.last_error = '; '.join(result.get('errors',{}).values())[:500]
-                    if result.get('restart_worker'):
+                    self.last_error = '; '.join(e for r in results for e in r.get('errors',{}).values())[:500]
+                    if any(r.get('restart_worker') for r in results):
                         self.stop()
                         self.retry_at = now+60
             if now < self.retry_at:
                 self.state = 'retrying'
                 return
             if not self.current:
-                job = self.store.take(self.session)
+                job = self.store.take(self.session, self.search_only)
                 if job:
+                    if set(job['stages']) == {'embedding'}:
+                        batch = [job]
+                        while len(batch) < 4:
+                            extra = self.store.take(self.session, True)
+                            if not extra:
+                                break
+                            batch.append(extra)
+                        job = dict(id=job['id'], stages=job['stages'], batch=batch)
                     if not self.worker:
                         self.start()
                         self.started = now
@@ -201,7 +225,7 @@ def serve(supervisor, token, host='127.0.0.1', port=18765):
                     raise ValueError('Incomplete request')
                 body = json.loads(data) if data and path[0]!='blobs' else {}
                 if self.command=='POST' and path==['lease']:
-                    result = supervisor.lease(body['session'],body['active'])
+                    result = supervisor.lease(body['session'],body['active'],body.get('search_only',False))
                 elif self.command=='GET' and path==['status']:
                     with supervisor.lock:
                         result = supervisor.status()
@@ -253,9 +277,8 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--data',required=True)
     parser.add_argument('--token-file',required=True)
-    parser.add_argument('--passive-pids',default='')
     args = parser.parse_args()
-    supervisor = Supervisor(args.data,tuple(int(x) for x in args.passive_pids.split(',') if x))
+    supervisor = Supervisor(args.data)
     server = serve(supervisor,Path(args.token_file).read_text().strip())
     def watchdog():
         while True:

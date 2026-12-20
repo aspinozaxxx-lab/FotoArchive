@@ -165,6 +165,8 @@ class RemotePanel(QWidget):
             state='Пауза'
         else:
             state={'embedding':'Поиск','faces':'Лица','caption':'Описание','location':'Места'}.get(pipeline.get('gpu_stage'),'Ожидание')
+            if pipeline.get('search_first'):
+                state='Каталог и поиск'
             if pipeline.get('caption_running'):
                 state+=' + описания'
             if pipeline.get('video_running'):
@@ -205,6 +207,10 @@ class RemotePanel(QWidget):
         current=', '.join(stages.get(stage,stage) for stage in status.get('current_stages',[]))
         if current:self.state.setToolTip('Этапы текущего задания: '+current)
         gpu=status.get('gpu',{}) if online else {}
+        if status.get('state')=='waiting_training':
+            blockers = [f"{p.get('name','Процесс')} · {p.get('memory_mb',0):.0f} МБ" for p in gpu.get('foreign',[])]
+            self.state.setToolTip('\n'.join(blockers) or f"Загрузка GPU {gpu.get('utilization',0)}% превышает порог запуска 20%")
+        self.gpu.setToolTip('\n'.join(f"Фоновая служба {p['name']} · {p['memory_mb']:.0f} МБ" for p in gpu.get('background',[])))
         self.gpu.setText(f"GPU: {gpu['utilization']}%" if gpu else 'GPU: —')
         self.memory.setText(f"Видеопамять: {gpu['memory_mb']/1024:.1f} из {gpu['total_mb']/1024:.1f} ГБ" if gpu else 'Видеопамять: —')
         problems=status.get('partial',0)+status.get('failed',0)

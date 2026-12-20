@@ -40,6 +40,31 @@ class PreparedEmbedder:
         return [np.ones(768, np.float32)/np.sqrt(768) for _ in images]
 
 
+def test_import_waits_for_search_commit_before_faces_and_descriptions(tmp_path, monkeypatch):
+    engine = make_engine(tmp_path, count=21)
+    engine.embedder = PreparedEmbedder()
+    pipe = engine.pipeline
+    background = []
+    monkeypatch.setattr(pipe.videos,'fill',lambda:background.append('video'))
+    monkeypatch.setattr(pipe.captions,'fill',lambda:background.append('caption'))
+    monkeypatch.setattr(engine,'process_one',lambda stages:background.append(stages[0]))
+    try:
+        deadline = time.monotonic()+15
+        while not background:
+            pipe.schedule()
+            if pipe.search_first:
+                pipe.process_gpu()
+                assert not background
+            assert time.monotonic()<deadline
+            time.sleep(.005)
+        assert background == ['video','caption']
+        assert engine.index.table.count_rows()==21 and engine.catalog.stats()['outbox']==0
+        pipe.process_gpu()
+        assert 'faces' in background
+    finally:
+        engine.close()
+
+
 def test_read_ahead_is_bounded_and_pause_requeues_all_owned_jobs(tmp_path):
     engine = make_engine(tmp_path)
     gate = threading.Event()

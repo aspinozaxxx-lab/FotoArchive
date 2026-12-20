@@ -19,6 +19,32 @@ from fotoarchive.video_content import VideoInput, decode_segment
 from fotoarchive.video_people import match_identity, label_people
 
 
+def test_parallel_frame_inputs_keep_timestamps_and_gpu_thread():
+    import threading
+    from types import SimpleNamespace
+    from fotoarchive.video_worker import analyze, image_text
+    owner = threading.get_ident()
+    gate = threading.Event()
+    def prepare(image):
+        red = image.getpixel((0,0))[0]
+        if not red:
+            assert gate.wait(3)
+        else:
+            gate.set()
+        return red
+    def embeddings(values):
+        assert threading.get_ident()==owner
+        return [np.eye(6)[i] for i in values]
+    images=[Image.new('RGB',(42,60),(i,0,0)) for i in range(6)]
+    times=list(range(0,6000,1000))
+    data=VideoInput({'requested_times_ms':times},images,np.zeros(0))
+    model=SimpleNamespace(prepare_pil=prepare,prepared_images=embeddings)
+    faces=SimpleNamespace(process_pil=lambda image,detail:[])
+    result=analyze(data,model,faces,lambda *_:{},[])
+    assert [(r['timestamp_ms'],np.argmax(r['vector']),r['thumbnail']) for r in result['frames']] == [
+        (times[i],i,image_text(image)) for i,image in enumerate(images)]
+
+
 def prepared_video(cat, duration=32000):
     path = cat.cfg.root/'2003/clip.mp4'
     path.parent.mkdir(parents=True, exist_ok=True)

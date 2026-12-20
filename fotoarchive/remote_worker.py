@@ -1,5 +1,6 @@
 """Disposable Linux GPU owner. Unpacked photographs only exist in RAM."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -64,6 +65,47 @@ class CudaVision(VisionLanguage):
         raise TimeoutError('CUDA model startup timed out')
 
 
+def prepare_photo_input(job, embedder):
+    raw = unpack(Path(job['blob']).read_bytes())
+    with Image.open(io.BytesIO(raw)) as source:
+        source.load()
+        return embedder.prepare_pil(ImageOps.exif_transpose(source).convert('RGB'))
+
+
+def embedding_batch(jobs, pool, get_model, proof):
+    started = time.monotonic()
+    results = [dict(id=j['id'], stages={}, errors={}, providers={}) for j in jobs]
+    ready, pixels = [], []
+    try:
+        embedder = get_model()
+        inputs = [pool.submit(prepare_photo_input, job, embedder) for job in jobs]
+        for result, future in zip(results, inputs):
+            try:
+                pixels.append(future.result())
+                ready.append(result)
+            except Exception as exc:
+                result['errors']['embedding'] = str(exc)[:500]
+        if ready:
+            vectors = embedder.prepared_images(pixels)
+            if len(vectors) != len(ready):
+                raise GPUUnavailable('Incomplete CUDA embedding batch')
+            session = embedder._session('vision')
+            evidence = proof('siglip', session)
+            for result, vector in zip(ready, vectors):
+                result['stages']['embedding'] = vector.tolist()
+                result['providers']['embedding'] = session.get_providers()[0]
+                if evidence:
+                    result['gpu_proof'] = {'siglip': evidence}
+    except Exception as exc:
+        for result in results:
+            if not result['errors']:
+                record_stage_error(result, 'embedding', exc)
+    elapsed = (time.monotonic()-started)/len(results)
+    for result in results:
+        result['elapsed'] = elapsed
+    return dict(id=results[0]['id'],batch=results)
+
+
 def main():
     die_with_parent()
     import onnxruntime as ort
@@ -74,6 +116,12 @@ def main():
     from .video_runtime import VideoOwner
     video_owner = VideoOwner(cfg, cuda=True)
     profiled = set()
+    pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='search-input')
+
+    def get_model():
+        nonlocal embedder
+        embedder = embedder or Embedder(cfg,profile=True,provider='CUDAExecutionProvider')
+        return embedder
 
     def proof(name,session):
         if name in profiled:
@@ -94,6 +142,11 @@ def main():
         return counts
     for line in sys.stdin:
         job = json.loads(line)
+        if 'batch' in job:
+            video_owner.close()
+            output = embedding_batch(job['batch'], pool, get_model, proof)
+            print('RESULT\t'+json.dumps(output),flush=True)
+            continue
         started = time.monotonic()
         output = dict(id=job['id'],stages={},errors={},providers={})
         try:
