@@ -112,7 +112,8 @@ class Library:
         return navigation_counts(self.catalog,filters) | dict(people=self.people())
 
     def places(self, filters, viewport='', step=5, asset_sql=''):
-        where, params = filters.expression()
+        from .live_photos import display_sql
+        where, params = display_sql(self.catalog,filters)
         if asset_sql:
             where += ' AND id IN ('+asset_sql+')'
         labels_where,labels_params = where,list(params)
@@ -167,11 +168,15 @@ class Library:
             from .collections_store import library_command
             payload = library_command(self.catalog, action, command)
         elif action == 'pick_page':
+            from .live_photos import decorate, display_sql
             cid = command['collection_id']
-            rows = self.db.execute('''SELECT a.* FROM collection_items i
-                JOIN assets a ON a.id=i.asset_id WHERE i.collection_id=? AND a.present=1 AND a.metadata_ready=1
-                ORDER BY i.rowid DESC LIMIT 8 OFFSET ?''',(cid,max(0,int(command.get('offset',0)))))
-            payload = dict(items=[dict(r) for r in rows], member=bool(self.db.execute(
+            where,params = display_sql(self.catalog,Filters(collection_id=cid))
+            rows = self.db.execute(f'''SELECT a.* FROM collection_items i
+                JOIN assets a ON a.id=i.asset_id WHERE i.collection_id=? AND {where}
+                ORDER BY i.rowid DESC LIMIT 8 OFFSET ?''',(cid,*params,max(0,int(command.get('offset',0)))))
+            items = [dict(r) for r in rows]
+            decorate(self.catalog,items)
+            payload = dict(items=items, member=bool(self.db.execute(
                 'SELECT 1 FROM collection_items WHERE collection_id=? AND asset_id=?',
                 (cid,command.get('asset_id'))).fetchone()))
         elif action == 'navigation':

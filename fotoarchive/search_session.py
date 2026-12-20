@@ -18,6 +18,8 @@ class SearchSession:
         self.presentation = None
         self.presentation_options = presentation or {}
         self.face_stream = None
+        from .live_photos import searchable_pairs
+        self.live_matches = searchable_pairs(catalog,filters) if mode!='browse' and vector is not None else {}
         if mode == "face":
             import numpy as np
             from .face_search import FaceSearchStream
@@ -62,7 +64,8 @@ class SearchSession:
         if mode == "browse":
             # Freeze membership and ordering on disk, not in Qt or Python.
             # New photos cannot move the boundary of an already viewed page.
-            where, params = filters.expression()
+            from .live_photos import display_sql
+            where, params = display_sql(catalog,filters)
             with catalog.db:
                 from .presentation import SORTS
                 order = SORTS.get(self.presentation_options.get('sort'), SORTS['newest'])
@@ -132,6 +135,9 @@ class SearchSession:
                 self.exhausted = False
         with self.catalog.db:
             for asset in items:
+                if asset['id'] in self.live_matches:
+                    photo,version = self.live_matches[asset['id']]
+                    asset = dict(id=photo,version=version,face_score=asset.get('face_score'))
                 if asset["id"] == self.exclude_id:
                     continue
                 self.catalog.db.execute("INSERT OR IGNORE INTO active_search VALUES(?,?,?,NULL,NULL,?,?,?)",
@@ -192,7 +198,10 @@ class SearchSession:
                 WHERE s.verdict IS NULL AND s.file_version=a.version AND a.present=1
                 ORDER BY s.ordinal LIMIT ?""", (limit,)).fetchall()
             if rows or self.exhausted:
-                return [self.catalog.media_units.asset_at(dict(row), row['unit_id']) for row in rows]
+                from .live_photos import decorate
+                items = [self.catalog.media_units.asset_at(dict(row), row['unit_id']) for row in rows]
+                decorate(self.catalog,items)
+                return items
             self.load_more()
 
     def mark(self, asset, result):
@@ -216,6 +225,7 @@ class SearchSession:
         return not self.exhausted or self.catalog.db.execute("SELECT 1 FROM active_search WHERE verdict IS NULL LIMIT 1").fetchone() is not None
 
     def page(self, offset=None, verdict=None, limit=200, expand=False):
+        from .live_photos import decorate
         if self.presentation:
             if offset is not None:
                 self.view_offset = max(0, offset)
@@ -224,6 +234,7 @@ class SearchSession:
             result = self.presentation.page(self.view_offset, self.view_verdict, limit, expand)
         else:
             result = self.raw_page(offset, verdict, limit, expand)
+        decorate(self.catalog,result['items'])
         for asset in result['items']:
             if asset.get('media_kind') == 'video' and self.mode != 'browse':
                 asset['matched_moments'] = [dict(row) for row in self.catalog.db.execute('''SELECT u.id unit_id,u.timestamp_ms,d.thumbnail

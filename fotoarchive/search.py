@@ -14,7 +14,7 @@ import pyarrow as pa
 from lancedb.index import BTree, FTS, IvfHnswSq
 
 from .catalog import Catalog, Filters
-from .config import EMBED_VERSION, FACE_VERSION, GEO_VERSION
+from .config import EMBED_VERSION, FACE_VERSION, GEO_VERSION, VIDEO_FORMATS
 
 
 SCHEMA = pa.schema([
@@ -223,14 +223,33 @@ class SearchIndex:
 
     def filter_where(self, filters):
         from dataclasses import replace
+        from .live_photos import display_sql, links, searchable_pairs
+        live = links(self.catalog)
         resolve_ids = bool(filters.place or filters.geo_bounds or filters.has_gps or filters.collection_id)
-        where, _ = replace(filters, place='', geo_bounds='', has_gps=False, collection_id='').expression(literal=True)
+        base = replace(filters, place='', geo_bounds='', has_gps=False, collection_id='')
+        if live and (resolve_ids or filters.media_kind=='photo'):
+            base = replace(base,media_kind='')
+        where, _ = base.expression(literal=True)
         if resolve_ids:
-            sql, params = filters.expression()
+            sql, params = display_sql(self.catalog,filters)
             # Exact catalogue membership is applied BEFORE nearest neighbours.
             # No vector migration or re-embedding is needed for a map rectangle.
             ids = ','.join(str(row[0]) for row in self.catalog.db.execute('SELECT id FROM assets WHERE '+sql, params))
             where += ' AND asset_id IN (' + (ids or '-1') + ')'
+        elif live:
+            omit = [str(m) for m,p in live.items() if p or filters.media_kind=='video']
+            if omit:
+                where += ' AND asset_id NOT IN ('+','.join(omit)+')'
+            if filters.media_kind=='photo':
+                solo = ','.join(str(m) for m,p in live.items() if not p) or '-1'
+                videos = ','.join(repr(ext) for ext in sorted(VIDEO_FORMATS))
+                where += f' AND (extension NOT IN ({videos}) OR asset_id IN ({solo}))'
+        # Match either part, using the still's date, location and other filters
+        # for the entire Live Photo. SearchSession collapses the two hits.
+        eligible = searchable_pairs(self.catalog,filters)
+        if eligible:
+            ids = ','.join(map(str,eligible))
+            where = f"(({where}) OR (present=1 AND metadata_ready=1 AND asset_id IN ({ids})))"
         return where
 
     def candidates(self, vector, query: str, filters: Filters, limit=200, offset=0, merge_all=False, exact=False):

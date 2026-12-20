@@ -170,7 +170,7 @@ class PhotoModel(QAbstractListModel):
             except ValueError:
                 date = 'Дата неизвестна'
             stack = f"\nВ стопке совпало: {asset['stack_count']} из {asset.get('stack_total',asset['stack_count'])}. Нажмите число, чтобы раскрыть." if asset.get('stack_count',0)>1 else ''
-            video = ''
+            video = '\nLive Photo' if asset.get('live_id') else ''
             if asset.get('media_kind') == 'video':
                 from .video import timestamp_text, search_coverage_text
                 moments = asset.get('matched_moments',[])

@@ -117,6 +117,7 @@ def visual_path(asset, cfg=None):
 
 
 def metadata_from_image(im: Image.Image) -> dict:
+    from .live_photos import photo_id
     exif = im.getexif()
     try:
         tags = dict(exif) | dict(exif.get_ifd(34665))
@@ -132,7 +133,7 @@ def metadata_from_image(im: Image.Image) -> dict:
     if tags.get(274) in (5, 6, 7, 8):
         width, height = height, width
     im.load()
-    return {"width": width, "height": height, "captured_at": captured,
+    return {"width": width, "height": height, "captured_at": captured, "live_content_id": photo_id(tags.get(37500)),
             "date_raw": date_raw, "date_offset": str(tags.get(36881, "")),
             "camera": " ".join(str(tags.get(t, "")).strip().strip("\x00") for t in (271, 272)).strip(),
             "orientation": "landscape" if width > height else "portrait" if height > width else "square",

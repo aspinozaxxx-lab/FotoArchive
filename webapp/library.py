@@ -16,7 +16,7 @@ from fotoarchive.navigation import navigation_counts
 from fotoarchive.search_session import SearchSession
 
 CARD = ('id','version','filename','folder','captured_at','media_kind','extension','width','height',
-        'duration_ms','timestamp_ms','stack_count','stack_key','stack_expanded')
+        'duration_ms','timestamp_ms','stack_count','stack_key','stack_expanded','live_id','live_version')
 DETAIL = CARD + ('description','size','camera','geo_text','user_place')
 SORTS = ('newest','oldest','name','added')
 
@@ -81,7 +81,14 @@ class Files:
         with closing(Catalog.open_reader(self.cfg)) as cat:
             row = lookup(cat,asset_id,version)
             if kind=='details':
-                return project(cat.media_units.asset_at(row),DETAIL)
+                from fotoarchive.live_photos import decorate
+                item = cat.media_units.asset_at(row)
+                decorate(cat,[item])
+                return project(item,DETAIL)
+            if kind=='live' or (kind=='preview' and row['extension'] in VIDEO_FORMATS):
+                if row['extension']!='.mov' or not cat.db.execute(
+                        'SELECT 1 FROM live_items WHERE motion_id=?',(asset_id,)).fetchone():
+                    raise FileNotFoundError
         if kind=='thumb':
             if not row.get('thumbnail'):
                 raise FileNotFoundError
@@ -92,7 +99,12 @@ class Files:
             raise FileNotFoundError
         if kind=='original' or (kind=='video' and path.suffix.lower() in VIDEO_FORMATS):
             return path
-        if kind!='preview' or path.suffix.lower() in VIDEO_FORMATS:
+        if kind=='live' and path.suffix.lower()=='.mov':
+            from .live_preview import preview
+            with self.locks[asset_id%len(self.locks)]:
+                root = self.cfg.data_dir/'previews'/'live'
+                return safe_file(preview(path,row,root),root,{'.mp4'})
+        if kind!='preview':
             raise FileNotFoundError
         from fotoarchive.media import PreviewCache
         cache = self.cfg.data_dir/'previews'

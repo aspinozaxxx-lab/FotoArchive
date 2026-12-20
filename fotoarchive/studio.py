@@ -54,8 +54,8 @@ class Studio:
     @staticmethod
     def icon_button(icon,title,check=False):
         button = QPushButton(symbol_icon(icon),'')
-        button.setIconSize(QSize(20,20))
-        button.setFixedSize(34,34)
+        button.setIconSize(QSize(18,18))
+        button.setFixedSize(28,28)
         button.setObjectName('icon')
         button.setToolTip(title)
         button.setAccessibleName(title)
@@ -67,10 +67,10 @@ class Studio:
         head.setObjectName('masthead')
         outer.addWidget(head)
         header = QHBoxLayout(head)
-        header.setContentsMargins(12,11,12,11)
+        header.setContentsMargins(9,2,9,2)
         header.setSpacing(5)
         logo = Iris()
-        logo.setFixedSize(33,34)
+        logo.setFixedSize(29,30)
         header.addWidget(logo)
         self.brand = QLabel('FotoArchive')
         self.brand.setObjectName('brand')
@@ -85,7 +85,7 @@ class Studio:
         selector.setObjectName('modes')
         group = QHBoxLayout(selector)
         group.setSpacing(1)
-        group.setContentsMargins(3,3,3,3)
+        group.setContentsMargins(2,1,2,1)
         for i,(icon,name) in enumerate([('books','Библиотека'),('table','Световой стол'),('pick','Отбор')]):
             self.view_mode.addItem(name)
             item = QPushButton(symbol_icon(icon),name)
@@ -103,7 +103,7 @@ class Studio:
         self.search_box.setObjectName('searchBox')
         self.search_box.setPlaceholderText('Поиск по архиву     Ctrl K')
         self.search_box.setMinimumWidth(90)
-        self.search_box.setMinimumHeight(36)
+        self.search_box.setFixedHeight(28)
         self.search_box.setClearButtonEnabled(True)
         find = self.search_box.addAction(symbol_icon('search'), QLineEdit.LeadingPosition)
         find.setToolTip('Найти')
@@ -210,7 +210,7 @@ class Studio:
         self.processing_toggle.setIcon(symbol_icon('process'))
         self.layout_button.setToolTip('Компоновка миниатюр')
         self.layout_button.setObjectName('icon')
-        self.layout_button.setFixedSize(34,34)
+        self.layout_button.setFixedSize(28,28)
 
     def update_recent(self):
         for i,btn in enumerate(self.recent):
@@ -293,7 +293,7 @@ def styles(bg,panel,soft,ink,muted,edge,accent,on):
     QWidget {{ font-family:'Segoe UI'; font-size: 13px; }}
     QMainWindow,QDialog {{ background:{bg}; }}
     QLabel#brand {{ font-size:17px; font-weight:700; }}
-    QLabel#heading {{ font-size:24px; font-weight:600; }}
+    QLabel#heading {{ font-size:16px; font-weight:600; }}
     QLabel#section {{ font-size:14px; font-weight:600; }}
     QLabel#muted {{ color:{muted}; font-size:12px; }}
     QFrame#masthead {{ background:{rgba(panel,75)}; border-bottom:1px solid {rgba(ink,19)}; }}
@@ -315,7 +315,11 @@ def styles(bg,panel,soft,ink,muted,edge,accent,on):
     QPushButton#nav:checked {{ background:{rgba(accent,30)}; color:{accent}; border-left:3px solid {accent}; }}
     QFrame#modes,QFrame#segments {{ background:{rgba(bg,175)}; border-radius:11px; }}
     QFrame#segments {{ background:{rgba(ink,18)}; }}
-    QFrame#modes QPushButton,QFrame#segments QPushButton {{ background:transparent; color:{muted}; padding:6px 10px; }}
+    QFrame#modes QPushButton,QFrame#segments QPushButton {{ background:transparent; color:{muted}; padding:3px 9px; }}
+    QFrame#galleryTools QPushButton,QFrame#galleryTools QComboBox,
+    QScrollArea#activeFilters QPushButton {{ padding:3px 6px; font-size:12px; }}
+    QFrame#galleryTools QPushButton#icon {{ padding:2px; }}
+    QScrollArea#activeFilters QScrollBar:horizontal {{ height:5px; }}
     QFrame#modes QPushButton:hover,QFrame#segments QPushButton:hover {{ background:{rgba(ink,20)}; }}
     QFrame#modes QPushButton:checked,QFrame#segments QPushButton:checked {{
         background:{rgba(ink,32)}; color:{ink}; font-weight:600; }}

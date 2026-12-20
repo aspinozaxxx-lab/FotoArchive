@@ -520,7 +520,7 @@ class Workspace(Studio,CollectionActions):
             row.addWidget(button)
             close = QPushButton('×')
             close.setFixedWidth(28)
-            close.setStyleSheet('padding: 7px 0;')
+            close.setStyleSheet('padding: 3px 0;')
             close.setToolTip('Снять фильтр: '+title)
             close.setAccessibleName('Снять фильтр: '+title)
             close.clicked.connect(remove)

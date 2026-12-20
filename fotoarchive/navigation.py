@@ -11,7 +11,8 @@ def navigation_counts(catalog, filters):
     db = catalog.db
     base = replace(filters, folder='', include_subfolders=True, media_kind='',
                    date_from='', date_to='', unknown_date=False)
-    where, params = base.expression()
+    from .live_photos import display_sql, kind_sql
+    where, params = display_sql(catalog,base)
     collection = None
     if base.collection_id:
         row = db.execute('SELECT revision FROM collections WHERE id=?', (base.collection_id,)).fetchone()
@@ -23,8 +24,8 @@ def navigation_counts(catalog, filters):
     cache = catalog._folder_days
     if key not in cache:
         # Keep the common case on the covering assets_stack_input index.
-        buckets = db.execute(f'''SELECT media_kind,folder,substr(captured_at,1,10) day,count(*)
-            FROM assets WHERE {where} GROUP BY media_kind,folder,day''', params)
+        buckets = db.execute(f'''SELECT {kind_sql(catalog)},folder,substr(captured_at,1,10) day,count(*)
+            FROM assets WHERE {where} GROUP BY 1,folder,day''', params)
         cache[key] = [tuple(row) for row in buckets]
         while len(cache)>3:
             cache.popitem(last=False)

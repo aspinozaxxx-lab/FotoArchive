@@ -250,8 +250,10 @@ def test_open_processing_drawer_keeps_report_and_footer_separate(qtbot,tmp_path,
     assert top(window.source_label)>top(panel)+panel.height()-1
     assert top(window.updates_label)>top(window.source_label)+window.source_label.height()-1
     drawer=window.processing_panel
-    assert drawer.geometry().bottom()<window.compact_status.geometry().top()
-    assert window.compact_status.geometry().bottom()<window.centralWidget().height()
+    status=window.compact_status
+    status_top=status.mapTo(window.centralWidget(),QPoint()).y()
+    assert drawer.mapTo(window.centralWidget(),QPoint(0,drawer.height())).y()<=status_top
+    assert status_top+status.height()<=window.centralWidget().height()
     drawer.ensureWidgetVisible(window.pause_button)
     qtbot.wait(20)
     assert drawer.viewport().rect().contains(window.pause_button.mapTo(drawer.viewport(),window.pause_button.rect().center()))

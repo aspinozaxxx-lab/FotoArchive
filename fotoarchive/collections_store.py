@@ -20,10 +20,13 @@ def initialize(db):
 
 
 def summary(db):
-    rows = db.execute('''SELECT c.id,c.name, count(a.id) AS total,
-            coalesce(sum(a.media_kind='video'),0) AS videos
+    has_live = db.execute("SELECT 1 FROM sqlite_master WHERE name='live_items'").fetchone()
+    live = 'live_items' if has_live else '(SELECT NULL motion_id,NULL photo_id WHERE 0)'
+    rows = db.execute(f'''SELECT c.id,c.name, count(distinct coalesce(l.photo_id,a.id)) AS total,
+            coalesce(sum(a.media_kind='video' AND l.motion_id IS NULL),0) AS videos
         FROM collections c LEFT JOIN collection_items i ON i.collection_id=c.id
         LEFT JOIN assets a ON a.id=i.asset_id AND a.present=1 AND a.metadata_ready=1
+        LEFT JOIN {live} l ON l.motion_id=a.id
         GROUP BY c.id ORDER BY c.modified DESC,c.name_key''')
     return dict(collections=[dict(row) for row in rows],
                 trash_count=db.execute('SELECT count(*) FROM trash').fetchone()[0])

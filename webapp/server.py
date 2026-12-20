@@ -197,7 +197,7 @@ def create_app(account,cfg):
     async def serve(request):
         args = request.match_info
         kind = args['kind']
-        pool = images if kind=='preview' else media
+        pool = images if kind in ('preview','live') else media
         asset_id,version = int(args['id']),int(args['version'])
         result = await asyncio.get_running_loop().run_in_executor(pool,files.get,kind,asset_id,version)
         if kind=='details':
@@ -206,7 +206,7 @@ def create_app(account,cfg):
         if kind=='original':
             extra = {'Content-Type':'application/octet-stream',
                      'Content-Disposition':"attachment; filename*=UTF-8''"+quote(result.name)}
-        elif kind=='video':
+        elif kind in ('video','live'):
             extra = {'Content-Type':{'.mp4':'video/mp4','.m4v':'video/mp4','.mov':'video/mp4',
                      '.webm':'video/webm','.mkv':'video/x-matroska','.avi':'video/x-msvideo'}.get(
                      result.suffix.lower(),'application/octet-stream')}
@@ -236,7 +236,7 @@ def create_app(account,cfg):
     app.router.add_post('/api/logout',sessions.logout)
     app.router.add_get('/api/{name:me|status|navigation}',api)
     app.router.add_post('/api/{name:page|collect|counts}',api)
-    app.router.add_get(r'/media/{kind:thumb|preview|details|original|video}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
+    app.router.add_get(r'/media/{kind:thumb|preview|details|original|video|live}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
     return app
 
 

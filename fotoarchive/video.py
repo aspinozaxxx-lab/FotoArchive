@@ -92,7 +92,9 @@ def probe(path):
             captured = date.isoformat()
     except (ValueError, TypeError):
         pass
-    return {'width': width, 'height': height, 'captured_at': captured, 'date_raw': raw_date,
+    from .live_photos import live_motion
+    content = live_motion(path,tags,duration)
+    return {'width': width, 'height': height, 'captured_at': captured, 'date_raw': raw_date, 'live_content_id':content,
             'date_offset': '', 'camera': ' '.join(tags.get(key, '') for key in
                 ('com.apple.quicktime.make', 'com.apple.quicktime.model')).strip(),
             'orientation': 'landscape' if width > height else 'portrait' if height > width else 'square',

@@ -122,9 +122,10 @@ class Presentation:
               CREATE TEMP TABLE grouped_matches(asset_id INTEGER PRIMARY KEY,ordinal INTEGER,key TEXT,
                 first INTEGER,n INTEGER,choice INTEGER,total INTEGER,media_kind TEXT,width INTEGER,height INTEGER);
               ''')
-            self.db.execute('''INSERT INTO grouped_matches
+            from .live_photos import kind_sql
+            self.db.execute(f'''INSERT INTO grouped_matches
           WITH candidates AS MATERIALIZED (
-            SELECT s.asset_id,s.ordinal,a.media_kind,a.width,a.height,coalesce(m.stack_key,'a:'||s.asset_id) key,
+            SELECT s.asset_id,s.ordinal,{kind_sql(self.session.catalog,'a.')} media_kind,a.width,a.height,coalesce(m.stack_key,'a:'||s.asset_id) key,
             CASE WHEN c.asset_id=s.asset_id THEN 0 WHEN p.asset_id IS NOT NULL THEN 1 ELSE 2 END cover
             FROM active_search s JOIN assets a ON a.id=s.asset_id
             LEFT JOIN stack_map m ON m.asset_id=s.asset_id

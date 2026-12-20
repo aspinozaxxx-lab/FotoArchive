@@ -122,8 +122,9 @@ class BrowseViews:
                         session.presentation.attach(self.maps.get(options))
                     finally:
                         self.control.db.set_progress_handler(None,0)
-                    session.media_totals = {row[0]:row[1] for row in catalog.db.execute('''SELECT a.media_kind,count(*)
-                      FROM active_search s CROSS JOIN assets a ON a.id=s.asset_id GROUP BY a.media_kind''')}
+                    from .live_photos import kind_sql
+                    session.media_totals = {row[0]:row[1] for row in catalog.db.execute(f'''SELECT {kind_sql(catalog,'a.')},count(*)
+                      FROM active_search s CROSS JOIN assets a ON a.id=s.asset_id GROUP BY 1''')}
                     session.media_totals[''] = sum(session.media_totals.values())
                 session.presentation.media_kind = requested_media
                 session.total = session.media_totals.get(requested_media,0)

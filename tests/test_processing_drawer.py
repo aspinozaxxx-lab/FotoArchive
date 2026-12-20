@@ -43,7 +43,8 @@ def test_drawer_fits_report_and_adapts_to_live_content_and_window_size(qtbot, tm
     drawer.ensureWidgetVisible(window.pause_button)
     qtbot.wait(30)
     assert drawer.viewport().rect().contains(window.pause_button.mapTo(drawer.viewport(), window.pause_button.rect().center()))
-    assert drawer.mapTo(window.centralWidget(), QPoint(0, drawer.height())).y() <= window.compact_status.y()
+    status_top = window.compact_status.mapTo(window.centralWidget(), QPoint()).y()
+    assert drawer.mapTo(window.centralWidget(), QPoint(0, drawer.height())).y() <= status_top
 
     window.resize(1480, 1200)
     qtbot.waitUntil(lambda: drawer.verticalScrollBar().maximum() == 0)

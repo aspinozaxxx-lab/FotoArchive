@@ -450,7 +450,11 @@ function makeTile(a,i,old){
     const badge=button(fmt(a.stack_count),e=>{e.stopPropagation();toggleStack(a,i)},'stack');
     badge.className='badge';badge.title=a.stack_expanded?'Свернуть стопку':'Раскрыть стопку';cell.append(badge);
   }
-  if(a.media_kind==='video'){
+  if(a.live_id){
+    const mark=el('span','LIVE','badge live');
+    mark.title='Live Photo';mark.prepend(el('i'));cell.append(mark);
+    cell.title+=' · Live Photo';cell.setAttribute('aria-label',cell.title);
+  }else if(a.media_kind==='video'){
     const clip=el('span',clock(a.duration_ms||0),'badge movie');clip.prepend(icon('movie'));cell.append(clip);
   }
   const tick=el('span','','tick');tick.title='Выбрать несколько';cell.append(tick);
@@ -646,15 +650,38 @@ $('save').onsubmit=async e=>{
   finally{submit.disabled=false}
 };
 const viewer=$('viewer'),stage=$('stage'),film=$('film');
-function openViewer(i){
-  if(!rows[i])return;
-  closeRail();choose(i);
-  if(!viewer.open)viewer.showModal();
-  const a=rows[i];
-  $('caption').textContent=a.filename+' · '+stamp(a.captured_at);
-  $('download').href=media(a,'original');
-  const video=a.media_kind==='video',node=el(video?'video':'img');
-  stage.replaceChildren(node);
+function stopPlayback(){
+  const clip=stage.querySelector('video');
+  if(clip){
+    clip.onerror=null;clip.pause();clip.removeAttribute('src');clip.load();
+  }
+  stage.replaceChildren();
+}
+function showMedia(a,moving){
+  stopPlayback();
+  const live=!!a.live_id,playing=live&&moving,video=a.media_kind==='video';
+  $('liveToggle').hidden=!live;
+  $('liveToggle').setAttribute('aria-pressed',String(playing));
+  const node=el(playing||video?'video':'img');
+  stage.append(node);
+  if(playing){
+    node.poster=media(a,'thumb');
+    node.autoplay=true;node.loop=true;node.defaultMuted=true;node.muted=true;node.playsInline=true;
+    node.className='motion';
+    node.onclick=()=>showMedia(a,false);
+    node.onerror=()=>{
+      if(!node.isConnected)return;
+      showMedia(a,false);notify('Движение недоступно. Открыт снимок.');
+    };
+    node.src='/media/live/'+a.live_id+'/'+a.live_version;
+    node.play().catch(()=>{
+      if(node.isConnected&&node.paused&&!node.error){
+        node.onclick=()=>node.play().catch(()=>showMedia(a,false));
+        node.controls=true;
+      }
+    });
+    return;
+  }
   if(video){
     node.controls=true;node.playsInline=true;node.poster=media(a,'thumb');node.preload='metadata';
     node.onloadedmetadata=()=>{if(a.timestamp_ms&&state.q)node.currentTime=a.timestamp_ms/1000};
@@ -664,6 +691,16 @@ function openViewer(i){
   node.onerror=()=>{if(node.isConnected)stage.replaceChildren(el('p',video?
     'Браузер не поддерживает это видео. Скачайте оригинал для просмотра.':'Не удалось открыть снимок.'))};
   node.src=media(a,video?'video':'preview');
+}
+$('liveToggle').onclick=()=>showMedia(rows[focus],$('liveToggle').getAttribute('aria-pressed')!=='true');
+function openViewer(i){
+  if(!rows[i])return;
+  closeRail();choose(i);
+  if(!viewer.open)viewer.showModal();
+  const a=rows[i];
+  $('caption').textContent=a.filename+' · '+stamp(a.captured_at);
+  $('download').href=media(a,'original');
+  showMedia(a,true);
   film.replaceChildren();
   for(let j=Math.max(0,i-5);j<=Math.min(rows.length-1,i+5);j++){
     const b=button('',()=>openViewer(j)),img=el('img');
@@ -673,7 +710,7 @@ function openViewer(i){
 }
 viewer.onclose=()=>{
   if(document.fullscreenElement)document.exitFullscreen();
-  stage.replaceChildren();film.replaceChildren();
+  stopPlayback();film.replaceChildren();
   if(focus>=0){
     const top=topOf(focus);
     if(top<sc.scrollTop||top>sc.scrollTop+sc.clientHeight-step)sc.scrollTop=Math.max(0,top-step);
@@ -685,7 +722,7 @@ $('like').onclick=()=>similar(rows[focus]);$('pick').onclick=()=>openBasket(rows
 $('full').onclick=()=>{if(document.fullscreenElement)document.exitFullscreen();else document.documentElement.requestFullscreen?.()};
 let delta=0,then=0,startX=0,startY=0;
 viewer.onwheel=e=>{
-  if(stage.querySelector('.big')||e.ctrlKey||e.target.closest('video'))return;
+  if(stage.querySelector('.big')||e.ctrlKey||e.target.closest('video:not(.motion)'))return;
   e.preventDefault();
   if(Date.now()-then>240||delta*e.deltaY<0)delta=0;
   then=Date.now();delta+=e.deltaY*(e.deltaMode===1?35:1);

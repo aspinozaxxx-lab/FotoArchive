@@ -246,6 +246,11 @@ class Viewer(QDialog):
         self.label = ElideLabel()
         self.label.setTextFormat(Qt.PlainText)
         top.addWidget(self.label, 1)
+        self.live_toggle = QPushButton('◉  LIVE')
+        self.live_toggle.setCheckable(True)
+        self.live_toggle.setToolTip('Включить движение или показать неподвижный снимок')
+        self.live_toggle.clicked.connect(lambda active:self.load(asset=self.asset,still_frame=not active))
+        top.addWidget(self.live_toggle)
         if self.box_owner and hasattr(self.box_owner,'show_add_menu'):
             self.add_button = QPushButton(symbol_icon('add_collection'),'В подборку')
             self.add_button.clicked.connect(lambda:self.box_owner.show_add_menu(self.add_button,self.asset) if self.asset else None)
@@ -305,10 +310,13 @@ class Viewer(QDialog):
         self.original_loaded = False
         self.loading_original = original
         self.faces = []
-        self.playing_video = bool(self.asset and self.asset.get('media_kind')=='video'
+        live = bool(self.asset and self.asset.get('live_id') and not self.frame_only)
+        self.playing_video = bool(self.asset and (self.asset.get('media_kind')=='video' or live)
                                   and not (self.frame_only or still_frame or original))
+        self.live_toggle.setVisible(live)
+        self.live_toggle.setChecked(live and self.playing_video)
         for name in ('fit','actual'):
-            self.controls[name].setEnabled(bool(self.asset) and not self.playing_video)
+            self.controls[name].setEnabled(bool(self.asset) and (not self.playing_video or live and name=='actual'))
         self.controls['original'].setEnabled(bool(self.asset))
         self.face_boxes_check.setEnabled(bool(self.asset) and not self.playing_video)
         self.share_button.setVisible(bool(self.asset))
@@ -334,6 +342,7 @@ class Viewer(QDialog):
                 from .video_player import VideoPane
                 self.video_pane = VideoPane(self.cfg,self,self.backend)
                 self.video_pane.frameRequested.connect(self.show_video_frame)
+                self.video_pane.liveFailed.connect(self.live_failed, Qt.QueuedConnection)
                 self.video_pane.assetChanged.connect(self.video_asset_changed)
                 self.media_stack.addWidget(self.video_pane)
             self.scene.clear()
@@ -358,6 +367,12 @@ class Viewer(QDialog):
             self.prefetch()
         if self.backend:
             self.backend.send(action="faces", asset_id=self.asset["id"], unit_id=self.asset.get('unit_id'))
+
+    def live_failed(self,asset_id,token):
+        if (not self.finished_cleanup and self.playing_video and self.asset and self.asset.get('live_id')==asset_id
+                and self.video_pane.generation==token):
+            self.load(asset=self.asset,still_frame=True)
+            self.label.setText(self.caption_text()+' · движение недоступно')
 
     def show_video_frame(self):
         if self.video_pane and self.asset:
@@ -474,7 +489,9 @@ class Viewer(QDialog):
         except (ValueError,TypeError):
             date='Дата неизвестна'
         text=f"{self.position + 1} · {self.asset['filename']} · {date}"
-        if self.asset.get('media_kind')=='video':
+        if self.asset.get('live_id'):
+            text+=' · Live Photo'
+        elif self.asset.get('media_kind')=='video':
             text+=' · видео' if self.playing_video else ' · кадр '+timestamp_text(self.asset.get('timestamp_ms'))
         return text
 
@@ -661,8 +678,11 @@ class MainWindow(Workspace, QMainWindow):
             progress_row.addLayout(box)
             self.progress_bars[key] = (text, bar, label)
         outer.addLayout(progress_row)
-        compact_footer = QHBoxLayout()
-        compact_footer.setContentsMargins(12,2,12,4)
+        tools = QFrame()
+        tools.setObjectName('galleryTools')
+        compact_footer = QHBoxLayout(tools)
+        compact_footer.setContentsMargins(6,1,6,1)
+        compact_footer.setSpacing(5)
         self.compact_status = ElideLabel('Открываю каталог…')
         self.compact_status.setObjectName('muted')
         self.processing_toggle = QPushButton('Обработка ▾')
@@ -670,7 +690,8 @@ class MainWindow(Workspace, QMainWindow):
         compact_footer.addWidget(self.processing_toggle)
         compact_footer.addWidget(self.compact_status,3)
         compact_footer.addWidget(self.message,2)
-        main_outer.addLayout(compact_footer)
+        compact_footer.addLayout(self.gallery_tools)
+        main_outer.addWidget(tools)
         self.install_workspace()
         self.update_face_panel()
         self.rotation_refresh = QTimer(self)
@@ -779,25 +800,26 @@ class MainWindow(Workspace, QMainWindow):
     def build_gallery(self):
         body = QWidget()
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(13,10,10,4)
-        layout.setSpacing(4)
+        layout.setContentsMargins(6,1,4,0)
+        layout.setSpacing(1)
         controls = QHBoxLayout()
-        controls.setContentsMargins(3,0,0,5)
-        heading = QVBoxLayout()
-        heading.setSpacing(0)
+        controls.setContentsMargins(3,0,0,0)
+        controls.setSpacing(3)
+        heading = QHBoxLayout()
+        heading.setSpacing(8)
         self.breadcrumbs = ElideLabel('Весь архив')
         self.breadcrumbs.setObjectName('heading')
-        self.breadcrumbs.setFixedHeight(34)
-        heading.addWidget(self.breadcrumbs)
+        self.breadcrumbs.setFixedHeight(24)
+        heading.addWidget(self.breadcrumbs,2)
         self.result_label = ElideLabel('Фотографии')
         self.result_label.setObjectName('muted')
-        self.result_label.setFixedHeight(19)
-        heading.addWidget(self.result_label)
+        self.result_label.setFixedHeight(22)
+        heading.addWidget(self.result_label,3)
         controls.addLayout(heading,1)
         group = QFrame()
         group.setObjectName('segments')
         media = QHBoxLayout(group)
-        media.setContentsMargins(3,3,3,3)
+        media.setContentsMargins(2,1,2,1)
         media.setSpacing(1)
         controls.addWidget(group,0,Qt.AlignVCenter)
         self.media_buttons = {}
@@ -826,7 +848,8 @@ class MainWindow(Workspace, QMainWindow):
         chip_scroll.setFrameShape(QFrame.NoFrame)
         chip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         chip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        chip_scroll.setFixedHeight(47)
+        chip_scroll.setObjectName('activeFilters')
+        chip_scroll.setFixedHeight(30)
         self.chips_panel = chip_scroll
         chip_contents = QWidget()
         self.chips_layout = QHBoxLayout(chip_contents)
@@ -851,9 +874,11 @@ class MainWindow(Workspace, QMainWindow):
         self.verdict_combo.setVisible(False)
         top.addWidget(self.verdict_combo)
         layout.addLayout(top)
-        period = QHBoxLayout()
+        period = self.gallery_tools = QHBoxLayout()
+        period.setSpacing(3)
         self.month_header = ElideLabel('')
         self.month_header.setObjectName('section')
+        self.month_header.setFixedWidth(118)
         period.addWidget(self.month_header,1)
         self.timeline_combo = QComboBox()
         self.timeline_combo.addItem('Перейти к дате…','')
@@ -971,7 +996,6 @@ class MainWindow(Workspace, QMainWindow):
         self.cancel_button.setVisible(False)
         bottom.addWidget(self.cancel_button)
         layout.addLayout(bottom)
-        layout.addLayout(period)
         self.splitter.addWidget(body)
 
     def build_details(self):
@@ -1387,7 +1411,9 @@ class MainWindow(Workspace, QMainWindow):
                   f"<p><b>Дата съёмки · {'метаданные видео' if asset.get('media_kind') == 'video' else 'EXIF'}</b><br>{html.escape(date_text)}</p>",
                   f"<p>{asset['width']} × {asset['height']} · {asset['extension'].upper().lstrip('.')} · {asset['size']/1024**2:.2f} МБ</p>",
                   f"<p>{html.escape(asset.get('camera') or 'Камера не указана')}</p>"]
-        if asset.get('media_kind') == 'video':
+        if asset.get('live_id'):
+            blocks.append('<p><b>Live Photo</b> · циклическое воспроизведение</p>')
+        elif asset.get('media_kind') == 'video':
             from .video import search_coverage_text
             blocks.append(f"<p><b>Видео · {timestamp_text(asset.get('duration_ms'))}</b><br>Найденный кадр: {timestamp_text(asset.get('timestamp_ms'))}. "
                           +html.escape(search_coverage_text(asset))+'</p>')
@@ -1561,6 +1587,9 @@ class MainWindow(Workspace, QMainWindow):
             self.show_library_check(check)
             if check.get('phase') == 'complete' and any(check.get(k) for k in ('added', 'changed', 'removed', 'restored')):
                 self.search(preserve_position=True)
+            return
+        if kind == 'live_photos_ready':
+            self.search(preserve_position=self.mode=='browse')
             return
         if kind == 'orientation_progress':
             stats = event['stats']

@@ -211,6 +211,8 @@ class Catalog:
         initialize_video(self)
         from .library import initialize_library
         initialize_library(self.db)
+        from .live_photos import initialize as initialize_live
+        initialize_live(self.db)
         self.db.executescript('''
             INSERT OR IGNORE INTO app_state(key,value) VALUES('browse_revision','0');
             INSERT OR IGNORE INTO app_state(key,value) VALUES('visual_revision','0');
@@ -393,6 +395,8 @@ class Catalog:
             self.db.execute("UPDATE assets SET " + ",".join(f"{k}=?" for k in allowed) + ",pixels=?,thumbnail=?,content_hash=?,metadata_ready=1 WHERE id=? AND version=?",
                 [metadata[k] for k in allowed] + [metadata["width"] * metadata["height"], str(thumbnail), content_hash, asset_id, job["file_version"]])
             self.db.execute('UPDATE assets SET duration_ms=? WHERE id=? AND version=?', (metadata.get('duration_ms', 0), asset_id, job['file_version']))
+            from .live_photos import remember
+            remember(self.db,asset_id,job['file_version'],metadata.get('live_content_id'),metadata.get('media_kind')=='video')
             self.media_units.create(job, metadata)
             indexed = self.db.execute('SELECT embed_version,face_version,geo_version FROM assets WHERE id=?',(asset_id,)).fetchone()
             if indexed and any(indexed):
@@ -533,13 +537,16 @@ class Catalog:
         return np.frombuffer(row[0], dtype=np.float32).copy() if row else None
 
     def browse(self, filters: Filters, offset=0, limit=200, literal_query=""):
-        where, params = filters.expression()
+        from .live_photos import display_sql, decorate
+        where, params = display_sql(self,filters)
         if literal_query:
             where += " AND (instr(lower(filename),lower(?))>0 OR instr(lower(relative_path),lower(?))>0)"
             params += [literal_query, literal_query]
         total = self.db.execute(f"SELECT count(*) FROM assets WHERE {where}", params).fetchone()[0]
         rows = self.db.execute(f"SELECT * FROM assets WHERE {where} ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?", params + [limit, offset])
-        return [dict(r) for r in rows], total
+        items = [dict(r) for r in rows]
+        decorate(self,items)
+        return items, total
 
     def stats(self, inventory_counts=None):
         from .video_archive import pipeline_version
@@ -576,7 +583,8 @@ class Catalog:
     def name_matches(self, query: str, filters: Filters, limit=200, offset=0):
         if len(query.strip()) < 3:
             return []
-        where, params = filters.expression()
+        from .live_photos import display_sql
+        where, params = display_sql(self,filters)
         literal = '"' + query.strip().replace('"', '""') + '"'
         return [dict(row) for row in self.db.execute(
             f"SELECT a.* FROM asset_names JOIN assets a ON a.id=asset_names.rowid WHERE asset_names MATCH ? AND {where} ORDER BY a.id LIMIT ? OFFSET ?",

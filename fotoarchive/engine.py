@@ -344,6 +344,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
 
     engine = None
     progress = None
+    live_pool = live_scan = None
     from .search_history import SearchHistory
     search_history = SearchHistory()
     try:
@@ -369,9 +370,22 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
         drain_outbox = bool(engine.catalog.db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone())
         file_batch = None
         emit({"type": "ready", "facets": engine.catalog.facets(), "includes": cfg.includes})
+        if not engine.catalog.state('live_photo_v1'):
+            from concurrent.futures import ThreadPoolExecutor
+            from .live_photos import scan_existing, install
+            live_pool = ThreadPoolExecutor(1,thread_name_prefix='live-photos')
+            live_scan = live_pool.submit(scan_existing,cfg,shutdown.is_set)
         if engine.trash_errors:
             emit(dict(type='trash_error',message='Не удалось сверить корзину.\n'+'\n'.join(engine.trash_errors[:10])))
         while not shutdown.is_set():
+            if live_scan and live_scan.done():
+                try:
+                    if install(engine.catalog,live_scan.result()):
+                        emit(dict(type='live_photos_ready'))
+                except Exception as exc:
+                    emit(dict(type='error',message=f'Не удалось сопоставить Live Photo. {exc}'))
+                finally:
+                    live_scan = None
             if pipeline.remote:
                 pipeline.remote.set_active(not paused)
                 if pipeline.remote.collect():
@@ -789,6 +803,8 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
     except Exception as exc:
         emit({"type": "fatal", "message": str(exc), "traceback": traceback.format_exc()})
     finally:
+        if live_pool:
+            live_pool.shutdown(wait=False,cancel_futures=True)
         search_history.close()
         if progress:
             progress.close()
