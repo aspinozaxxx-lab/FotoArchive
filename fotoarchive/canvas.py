@@ -4,6 +4,7 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 from .gallery import PhotoModel
 from .smooth_scroll import PhotoGallery
+from .mosaic import MosaicView
 from .video import timestamp_text
 
 
@@ -201,7 +202,7 @@ class StackMotion(QWidget):
             p.drawPixmap(rect.toRect(), pixmap)
 
 
-class CanvasGallery(PhotoGallery):
+class CanvasGallery(MosaicView,PhotoGallery):
     zoomRequested = Signal(int)
     hoverVideo = Signal(dict)
 
@@ -311,6 +312,11 @@ class CanvasGallery(PhotoGallery):
         super().setModel(model)
         if model is not None:
             model.modelAboutToBeReset.connect(self.cancel_reflow)
+
+    def selectionChanged(self,selected,deselected):
+        super().selectionChanged(selected,deselected)
+        if self.mosaic:
+            self.viewport().update()
 
     def remember_view_position(self):
         if self._reflow_anchor or not self.model() or not self.model().rowCount():

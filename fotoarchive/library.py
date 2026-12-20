@@ -178,6 +178,14 @@ class Library:
         if action in ('collections', 'collection_edit', 'trash_list'):
             from .collections_store import library_command
             payload = library_command(self.catalog, action, command)
+        elif action == 'pick_page':
+            cid = command['collection_id']
+            rows = self.db.execute('''SELECT a.* FROM collection_items i
+                JOIN assets a ON a.id=i.asset_id WHERE i.collection_id=? AND a.present=1 AND a.metadata_ready=1
+                ORDER BY i.rowid DESC LIMIT 8 OFFSET ?''',(cid,max(0,int(command.get('offset',0)))))
+            payload = dict(items=[dict(r) for r in rows], member=bool(self.db.execute(
+                'SELECT 1 FROM collection_items WHERE collection_id=? AND asset_id=?',
+                (cid,command.get('asset_id'))).fetchone()))
         elif action == 'navigation':
             payload = self.navigation(Filters(**command.get('filters', {})))
         elif action == 'places':
@@ -227,7 +235,7 @@ class LibraryReader:
 
     def send(self, command):
         with self.condition:
-            if command['action'] in ('library_navigation', 'library_places', 'library_storyboard'):
+            if command['action'] in ('library_navigation', 'library_places', 'library_storyboard','library_pick_page'):
                 self.reads[command['action']] = command
             elif len(self.writes) < 64:
                 self.writes.append(command)

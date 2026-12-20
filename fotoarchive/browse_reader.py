@@ -18,7 +18,7 @@ class StackMaps:
         self.folder.mkdir(exist_ok=True)
 
     def get(self,options):
-        key = options.get('seconds',2),options.get('versions',True)
+        key = options.get('seconds',2),options.get('versions',True),bool(options.get('visual'))
         if key not in self.maps:
             from .presentation import Presentation
             Presentation(SimpleNamespace(catalog=self.catalog),options).mapping()
@@ -71,7 +71,9 @@ class BrowseViews:
         self.identity = self.control.state('catalog_identity') or str((cfg.data_dir/'catalog.sqlite3').stat().st_ctime_ns)
 
     def current_revision(self, command):
+        opts = command.get('presentation',{})
         return (self.identity, self.control.state('browse_revision'),
+            self.control.state('visual_revision',0) if opts.get('visual') and opts.get('stacks') else None,
             self.control.state('library_revision') if
             any(command.get('filters', {}).get(k) for k in ('place', 'has_gps', 'geo_bounds')) else None)
 
@@ -94,7 +96,7 @@ class BrowseViews:
             fields['collection_revision'] = row[0] if row else -1
         else:
             fields.pop('collection_id')
-        key = tuple(sorted(fields.items())) + tuple((k, options.get(k)) for k in ('sort', 'stacks', 'seconds', 'versions'))
+        key = tuple(sorted(fields.items())) + tuple((k, options.get(k)) for k in ('sort', 'stacks', 'seconds', 'versions','visual'))
         self.cache_key = key
         self.cache_command = command
         if key in self.views:

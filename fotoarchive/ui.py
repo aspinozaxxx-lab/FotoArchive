@@ -595,6 +595,10 @@ class MainWindow(Workspace, QMainWindow):
         header.addWidget(self.forward_button)
         self.collection_header(header)
         header.addStretch()
+        self.view_mode = QComboBox()
+        self.view_mode.addItems(['Библиотека','Световой стол','Отбор'])
+        self.view_mode.setAccessibleName('Режим просмотра')
+        header.addWidget(self.view_mode)
         self.summary = QLabel("Открываю каталог…")
         self.summary.hide()
         add = QPushButton("Добавить папки")
@@ -611,7 +615,7 @@ class MainWindow(Workspace, QMainWindow):
         for button in (self.sidebar_toggle,self.details_toggle):
             button.setCheckable(True)
             header.addWidget(button)
-        self.library_menu = QPushButton('Библиотека ▾')
+        self.library_menu = QPushButton('Меню ▾')
         header.addWidget(self.library_menu)
         outer.addLayout(header)
         search_row = QHBoxLayout()
@@ -873,9 +877,14 @@ class MainWindow(Workspace, QMainWindow):
         self.timeline_combo.setMaximumWidth(200)
         period.addWidget(self.timeline_combo)
         self.layout_combo = QComboBox()
-        self.layout_combo.addItems(['Плотно','Пропорции','Целиком'])
+        self.layout_combo.addItems(['Плотно','Пропорции','Целиком','Мозаика'])
         self.layout_combo.setToolTip('Целиком — одинаковые ячейки без обрезки кадра')
-        period.addWidget(self.layout_combo)
+        self.layout_combo.setParent(body)
+        self.layout_combo.hide()
+        from .icons import symbol_icon
+        self.layout_button = QPushButton(symbol_icon('mosaic'),'')
+        self.layout_button.setAccessibleName('Компоновка миниатюр')
+        period.addWidget(self.layout_button)
         self.thumbnail_size = QSlider(Qt.Horizontal)
         self.thumbnail_size.setRange(120,420)
         self.thumbnail_size.setValue(220)
@@ -945,7 +954,9 @@ class MainWindow(Workspace, QMainWindow):
         self.gallery.doubleClicked.connect(self.view_photo)
         open_shortcut = QShortcut(QKeySequence('Return'),self.gallery,activated=lambda:self.view_photo(self.gallery.currentIndex()))
         open_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self.canvas_splitter.addWidget(self.gallery)
+        self.mode_pages = QStackedWidget()
+        self.mode_pages.addWidget(self.gallery)
+        self.canvas_splitter.addWidget(self.mode_pages)
         self.canvas_splitter.setStretchFactor(1,1)
         layout.addWidget(self.canvas_splitter, 1)
         self.empty_label = QLabel("Здесь появятся фотографии. Нажмите «Добавить папки», чтобы начать.")
@@ -978,9 +989,20 @@ class MainWindow(Workspace, QMainWindow):
         panel.setMinimumWidth(260)
         panel.setMaximumWidth(430)
         outer = QVBoxLayout(panel)
-        label = QLabel("О фотографии")
+        label = QLabel("Сведения")
         label.setObjectName("section")
-        outer.addWidget(label)
+        title = QHBoxLayout()
+        title.addWidget(label,1)
+        from .icons import symbol_icon
+        self.pin_details = QPushButton(symbol_icon('pin'),'Закрепить')
+        self.pin_details.setCheckable(True)
+        self.pin_details.setToolTip('Оставлять сведения справа при смене снимка и режима')
+        title.addWidget(self.pin_details)
+        close = QPushButton('×')
+        close.setAccessibleName('Скрыть сведения')
+        close.clicked.connect(lambda:self.details_toggle.setChecked(False))
+        title.addWidget(close)
+        outer.addLayout(title)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -1119,6 +1141,10 @@ class MainWindow(Workspace, QMainWindow):
     def restore_gallery_position(self, restore, request_id, attempt=0):
         if request_id != self.request_id or not self.model.rowCount():
             return
+        if self.active_view==2:
+            self.culling.film.scrollTo(self.gallery.currentIndex(),QListView.PositionAtCenter)
+            self._stack_change = None
+            return
         row = min(restore['row'], self.model.rowCount() - 1)
         # In a batched QListView the anchor can already have a rectangle while
         # the scroll range still covers only the first batch. Wait for the last
@@ -1171,6 +1197,8 @@ class MainWindow(Workspace, QMainWindow):
                           **({'layout_until':offset+self.model.PAGE_SIZE} if offset>self.model.rowCount() else {}))
 
     def scroll_more(self):
+        if self.active_view==2:
+            return
         bar = self.gallery.verticalScrollBar()
         if not self.loading and bar.maximum() - bar.value() < max(500, self.gallery.viewport().height() * 2) and self.model.canFetchMore():
             self.model.fetchMore()
@@ -1343,8 +1371,12 @@ class MainWindow(Workspace, QMainWindow):
         if not asset:
             return
         if not self.selected_asset or self.selected_asset["id"] != asset["id"]:
+            if previous is not None and previous.isValid() and not self.pin_details.isChecked():
+                self.details_toggle.setChecked(False)
             self.details_scroll.verticalScrollBar().setValue(0)
         self.selected_asset = asset
+        if self.view_mode.currentIndex()==2:
+            self.culling.display(index)
         self.save_context_timer.start()
         pixmap = QPixmap(asset.get("thumbnail") or "")
         self.detail_image.setPhoto(pixmap)
@@ -1409,6 +1441,8 @@ class MainWindow(Workspace, QMainWindow):
 
     def clear_details(self):
         self.selected_asset = None
+        if self.view_mode.currentIndex()==2:
+            self.culling.clear()
         self.detail_image.setPhoto(QPixmap())
         self.face_hint.setText("Выберите фотографию для поиска по лицу.")
         self.details.setText("<p style='color:#82909a'>Выберите фотографию, чтобы увидеть её сведения.</p>")
@@ -1791,6 +1825,9 @@ class MainWindow(Workspace, QMainWindow):
 
     def closeEvent(self, event):
         self.persist_workspace()
+        self.culling.clear()
+        self.culling.buffer.close()
+        self.culling.basket.pool.waitForDone(3000)
         self.auto_filter.stop()
         self.save_context_timer.stop()
         self.navigation_timer.stop()

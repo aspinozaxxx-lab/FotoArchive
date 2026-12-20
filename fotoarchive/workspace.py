@@ -46,6 +46,21 @@ class Workspace(CollectionActions):
         self.navigation_timer.timeout.connect(self.request_navigation)
 
     def install_workspace(self):
+        from .culling import Culling
+        self.culling = Culling(self)
+        self.mode_pages.addWidget(self.culling)
+        self.mode_layouts = [self.preferences.values.get('layout_mode',0),
+                             self.preferences.values.get('table_layout',3)]
+        self.mode_sidebars = [self.preferences.values.get('sidebar',True),
+                              self.preferences.values.get('table_sidebar',False),False]
+        self.active_view = 0
+        self.view_mode.currentIndexChanged.connect(self.change_view)
+        menu = QMenu(self.layout_button)
+        for i in range(self.layout_combo.count()):
+            action = menu.addAction(self.layout_combo.itemText(i),lambda checked=False,n=i:self.layout_combo.setCurrentIndex(n))
+            action.setCheckable(True)
+        self.layout_button.setMenu(menu)
+        self.pin_details.toggled.connect(self.pin_information)
         # Keep the established filter widgets as the single source of their values.
         self.folder_combo.hide()
         self.media_combo.hide()
@@ -176,6 +191,7 @@ class Workspace(CollectionActions):
         self.thumbnail_size.setValue(int(self.preferences.values.get('thumbnail_size',220)))
         self.layout_combo.setCurrentIndex(int(self.preferences.values.get('layout_mode',0)))
         self.sidebar_toggle.setChecked(self.preferences.values.get('sidebar',True))
+        self.pin_details.setChecked(self.preferences.values.get('pin_details',True))
         self.details_toggle.setChecked(self.preferences.values.get('details',False))
         self.sidebar.setVisible(self.sidebar_toggle.isChecked())
         self.details_panel.setVisible(self.details_toggle.isChecked())
@@ -188,6 +204,7 @@ class Workspace(CollectionActions):
         if self.preferences.values.get('splitter_sizes'):
             self.splitter.setSizes(self.preferences.values['splitter_sizes'])
         self.resize_thumbnails()
+        self.view_mode.setCurrentIndex(max(0,min(2,int(self.preferences.values.get('view_mode',0)))))
         self._restoring_controls = False
         self.refresh_chips()
         self._view_state = self.workspace_state()
@@ -200,11 +217,19 @@ class Workspace(CollectionActions):
             self.auto_filter.start()
 
     def presentation_options(self):
-        return dict(stacks=self.stacks_check.isChecked(),seconds=int(self.preferences.values.get('stack_seconds',2)),
+        visual = self.preferences.values.get('stack_visual',True)
+        return dict(stacks=self.stacks_check.isChecked(),visual=visual,
+                    seconds=int(self.preferences.values.get('stack_visual_seconds',5) if visual
+                                else self.preferences.values.get('stack_seconds',2)),
                     versions=self.preferences.values.get('stack_versions',True),expanded=sorted(self.expanded_stacks),
                     sort=self.sort_combo.currentData() or 'newest')
 
     def capture_anchor(self):
+        if self.active_view==2:
+            index = self.gallery.currentIndex()
+            if index.isValid() and (item := self.model.asset(index.row())):
+                return dict(asset_id=item['id'],selected_id=item['id'],row=index.row(),
+                            offset_y=0,loaded_count=self.model.rowCount())
         index = self.gallery.indexAt(QPoint(12,12))
         if not index.isValid():
             index = self.gallery.currentIndex()
@@ -302,8 +327,12 @@ class Workspace(CollectionActions):
             return
         state = self.workspace_state()
         state['anchor'] = self.capture_anchor()
-        self.save_preferences(browser_state=state,thumbnail_size=self.thumbnail_size.value(),layout_mode=self.layout_combo.currentIndex(),
-                              sidebar=self.sidebar_toggle.isChecked(),details=self.details_toggle.isChecked(),
+        self.mode_sidebars[self.active_view] = self.sidebar_toggle.isChecked()
+        self.save_preferences(browser_state=state,thumbnail_size=self.thumbnail_size.value(),layout_mode=self.mode_layouts[0],
+                              view_mode=self.active_view,table_layout=self.mode_layouts[1],table_sidebar=self.mode_sidebars[1],
+                              pick_collection=self.culling.target or self.preferences.values.get('pick_collection',''),
+                              pin_details=self.pin_details.isChecked(),
+                              sidebar=self.mode_sidebars[0],details=self.details_toggle.isChecked(),
                               splitter_sizes=self.splitter.sizes(),
                               window_geometry=bytes(self.saveGeometry().toHex()).decode())
 
@@ -312,7 +341,7 @@ class Workspace(CollectionActions):
         self.save_context_timer.start()
 
     def update_month_header(self):
-        index = self.gallery.indexAt(QPoint(12,12))
+        index = self.gallery.currentIndex() if self.active_view==2 else self.gallery.indexAt(QPoint(12,12))
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         captured = (asset or {}).get('captured_at')
         months = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь']
@@ -541,11 +570,50 @@ class Workspace(CollectionActions):
         self.update_face_panel(save=True)
         self.reset_filters()
 
+    def pin_information(self,pinned):
+        self.pin_details.setText('Закреплено' if pinned else 'Закрепить')
+        self.save_context_timer.start()
+
+    def change_view(self,mode):
+        if mode not in (0,1,2) or mode==self.active_view:
+            return
+        previous = self.active_view
+        self.mode_sidebars[previous] = self.sidebar_toggle.isChecked()
+        self.active_view = mode
+        self.gallery.stop_stack_transition()
+        self.gallery.stop_hover()
+        self.gallery.stop_scroll()
+        self.gallery.preserve_view_position()
+        self.sidebar_toggle.setChecked(self.mode_sidebars[mode])
+        self.mode_pages.setCurrentIndex(int(mode==2))
+        for control in (self.layout_button,self.thumbnail_size):
+            control.setVisible(mode!=2)
+        if mode==2:
+            self.culling.sync(self.collection_id)
+            self.culling.display(self.gallery.currentIndex())
+            self.culling.film.setFocus()
+        else:
+            self.culling.clear()
+            self.gallery.setStyleSheet('QListView#photoGallery {background:#17191d;}' if mode==1 else '')
+            self.layout_combo.setCurrentIndex(self.mode_layouts[mode])
+            self.resize_thumbnails()
+            self.gallery.setFocus()
+            if previous==2 and self.gallery.currentIndex().isValid():
+                self.gallery.scrollTo(self.gallery.currentIndex(),QAbstractItemView.PositionAtCenter)
+        self.save_context_timer.start()
+
     def resize_thumbnails(self,*_):
         if not hasattr(self,'delegate'):
             return
         self.gallery.preserve_view_position()
         self.gallery.stop_scroll()
+        mode = self.layout_combo.currentIndex()
+        if self.active_view!=2:
+            self.mode_layouts[self.active_view] = mode
+        for i,action in enumerate(self.layout_button.menu().actions()):
+            action.setChecked(i==mode)
+        self.layout_button.setToolTip('Компоновка · '+self.layout_combo.currentText())
+        self.gallery.mosaic = mode==3
         self.delegate.edge = self.thumbnail_size.value()
         self.delegate.proportions = self.layout_combo.currentIndex()==1
         self.delegate.full_frame = self.layout_combo.currentIndex()==2
@@ -569,6 +637,9 @@ class Workspace(CollectionActions):
     def toggle_panels(self):
         if isinstance(QApplication.focusWidget(),QLineEdit):
             return
+        if self.pin_details.isChecked() and self.details_toggle.isChecked():
+            self.sidebar_toggle.toggle()
+            return
         visible = not self.sidebar_toggle.isChecked() and not self.details_toggle.isChecked()
         self.sidebar_toggle.setChecked(visible)
         self.details_toggle.setChecked(visible)
@@ -577,14 +648,26 @@ class Workspace(CollectionActions):
         dialog = QDialog(self)
         dialog.setWindowTitle('Стопки снимков')
         form = QFormLayout(dialog)
-        label = QLabel('Время между соседними кадрами одной камеры.\n0 секунд — объединять только версии. Оригиналы и поиск сохраняются.')
+        label = QLabel('Соседние кадры с одной камеры в одной папке.\n0 секунд — объединять только версии. Каждый файл остаётся в поиске.')
         form.addRow(label)
         from PySide6.QtWidgets import QSpinBox
         seconds = QSpinBox()
         seconds.setRange(0,60)
         seconds.setSuffix(' с')
-        seconds.setValue(int(self.preferences.values.get('stack_seconds',2)))
+        seconds.setValue(self.presentation_options()['seconds'])
         form.addRow('Интервал серии',seconds)
+        visual = QCheckBox('Расширять серию до 15 с при визуальном сходстве')
+        visual.setChecked(self.presentation_options()['visual'])
+        visual.setToolTip('Сравниваем кадры по SigLIP 2 при наличии данных поиска. Порог сходства — 0,92.')
+        intervals = {True:int(self.preferences.values.get('stack_visual_seconds',5)),
+                     False:int(self.preferences.values.get('stack_seconds',2))}
+        def switch_rule(checked):
+            intervals[not checked] = seconds.value()
+            seconds.setMaximum(14 if checked else 60)
+            seconds.setValue(intervals[checked])
+        visual.toggled.connect(switch_rule)
+        seconds.setMaximum(14 if visual.isChecked() else 60)
+        form.addRow(visual)
         versions = QCheckBox('Объединять RAW, JPEG и производные версии')
         versions.setChecked(self.preferences.values.get('stack_versions',True))
         form.addRow(versions)
@@ -592,7 +675,9 @@ class Workspace(CollectionActions):
         button.clicked.connect(dialog.accept)
         form.addRow(button)
         if dialog.exec() == QDialog.Accepted:
-            self.save_preferences(stack_seconds=seconds.value(),stack_versions=versions.isChecked())
+            intervals[visual.isChecked()] = seconds.value()
+            self.save_preferences(stack_seconds=intervals[False],stack_visual_seconds=intervals[True],
+                                  stack_visual=visual.isChecked(),stack_versions=versions.isChecked())
             self.expanded_stacks.clear()
             self.search(preserve_position=True)
 
@@ -605,11 +690,13 @@ class Workspace(CollectionActions):
             first, _ = min(candidates, key=lambda pair: pair[0])
             row, asset = next((pair for pair in candidates if pair[0] == row),
                               min(candidates, key=lambda pair: pair[0]))
-            rect = self.gallery.visualRect(self.model.index(row))
+            view = self.culling.film if self.active_view==2 else self.gallery
+            rect = view.visualRect(self.model.index(row))
             self._pending_anchor = dict(asset_id=asset['id'], row=row, selected_id=asset['id'],
                                         offset_y=rect.y(), loaded_count=self.model.rowCount())
             self._stack_change = dict(request_id=self.request_id+1, geometry_prefix=first)
-            self.gallery.begin_stack_transition(key, rect)
+            if self.active_view!=2:
+                self.gallery.begin_stack_transition(key, rect)
         if key in self.expanded_stacks:
             self.expanded_stacks.remove(key)
         else:
@@ -620,8 +707,9 @@ class Workspace(CollectionActions):
         self.expanded_stacks = values
         self.search(preserve_position=True)
 
-    def gallery_menu(self,point):
-        index = self.gallery.indexAt(point)
+    def gallery_menu(self,point,view=None):
+        view = view or self.gallery
+        index = view.indexAt(point)
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         if not asset:
             return
@@ -655,7 +743,7 @@ class Workspace(CollectionActions):
         menu.addSeparator()
         menu.addAction('Открыть оригинал',self.external_open)
         menu.addAction('Показать в Проводнике',self.reveal)
-        menu.exec(self.gallery.viewport().mapToGlobal(point))
+        menu.exec(view.viewport().mapToGlobal(point))
         menu.deleteLater()
 
     def refresh_people(self,people):

@@ -174,6 +174,9 @@ class CollectionActions:
             self.trash_progress.deleteLater()
             self.trash_progress = None
             return False
+        if kind=='library_pick_page':
+            self.culling.receive(event)
+            return True
         if kind in ('duplicate_groups','duplicate_error'):
             self.duplicates = event.get('groups')
             self.duplicate_error = event.get('message','')
@@ -183,6 +186,7 @@ class CollectionActions:
             self.collections = event['collections']
             self.trash_button.setText('Корзина' + (f" · {event['trash_count']}" if event['trash_count'] else ''))
             cid = event.get('collection_id','')
+            self.culling.sync(cid if event.get('operation')=='create' else '')
             if self.collections_dialog:
                 self.collections_dialog.reload(cid)
             if self.collection_id and not self.current_collection():
@@ -198,6 +202,7 @@ class CollectionActions:
                     rename='Название сохранено',delete='Подборка удалена. Файлы сохранены.',
                     remove=f'Убрано из подборки — {count}.')[event['operation']])
         elif kind=='library_error' and event.get('serial')=='collections':
+            self.culling.refresh()
             QMessageBox.warning(QApplication.activeModalWidget() or self,'Подборки',event['message'])
         elif kind=='library_trash_list':
             if self.trash_dialog:

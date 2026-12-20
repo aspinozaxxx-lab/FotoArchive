@@ -18,6 +18,17 @@ def draw_symbol(painter,name,rect,color):
         line(5,12,19,12)
         line(12+direction*7,12,12+direction*1,6)
         line(12+direction*7,12,12+direction*1,18)
+    elif name=='mosaic':
+        for box in ((2,3,11,11),(16,3,6,6),(16,12,6,9),(2,17,11,4)):
+            painter.drawRoundedRect(QRectF(*box),1,1)
+    elif name=='pin':
+        line(7,3,17,3)
+        line(8,3,8,10)
+        line(16,3,16,10)
+        line(8,10,5,14)
+        line(16,10,19,14)
+        line(5,14,19,14)
+        line(12,14,12,22)
     elif name=='fit':
         for x,y,sx,sy in ((3,3,1,1),(21,3,-1,1),(3,21,1,-1),(21,21,-1,-1)):
             line(x,y,x+sx*5,y);line(x,y,x,y+sy*5)

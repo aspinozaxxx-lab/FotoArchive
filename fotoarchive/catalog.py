@@ -211,6 +211,11 @@ class Catalog:
         initialize_library(self.db)
         self.db.executescript('''
             INSERT OR IGNORE INTO app_state(key,value) VALUES('browse_revision','0');
+            INSERT OR IGNORE INTO app_state(key,value) VALUES('visual_revision','0');
+            CREATE TRIGGER IF NOT EXISTS visual_update AFTER UPDATE OF embed_version ON assets
+            WHEN NEW.media_kind='photo' AND NEW.embed_version IS NOT OLD.embed_version BEGIN
+              UPDATE app_state SET value=CAST(value AS INTEGER)+1 WHERE key='visual_revision';
+            END;
             CREATE TRIGGER IF NOT EXISTS browse_insert AFTER INSERT ON assets BEGIN
               UPDATE app_state SET value=CAST(value AS INTEGER)+1 WHERE key='browse_revision';
             END;

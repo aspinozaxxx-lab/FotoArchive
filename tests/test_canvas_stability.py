@@ -17,7 +17,7 @@ def deep_view(qtbot,w):
     assert w.gallery._view_anchor and w.gallery._view_anchor['row']>2000
 
 
-@pytest.mark.parametrize('mode',[0,1,2])
+@pytest.mark.parametrize('mode',[0,1,2,3])
 def test_window_zoom_and_screen_changes_keep_visible_photo(qtbot,stack_window,mode):
     w=stack_window;w.layout_combo.setCurrentIndex(mode)
     deep_view(qtbot,w)
