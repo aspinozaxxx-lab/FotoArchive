@@ -1,5 +1,5 @@
 """Large preview, filmstrip and a saved pick list over the current result model."""
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, QEvent
 from PySide6.QtGui import QKeySequence, QPainter, QPixmap, QShortcut
 from PySide6.QtWidgets import (QAbstractItemView, QComboBox, QHBoxLayout, QLabel,
     QListView, QPushButton, QVBoxLayout, QWidget)
@@ -69,16 +69,15 @@ class Culling(QWidget):
         left.addWidget(self.stage,1)
         controls = QHBoxLayout()
         self.caption = ElideLabel('')
-        for text,callback in [('←',lambda:self.go(-1)),('→',lambda:self.go(1))]:
-            button = QPushButton(text)
-            button.clicked.connect(callback)
-            controls.addWidget(button)
         controls.addWidget(self.caption,1)
         self.open = QPushButton('Открыть')
         self.open.clicked.connect(lambda:owner.view_photo(owner.gallery.currentIndex()))
         controls.addWidget(self.open)
         left.addLayout(controls)
         self.film = strip(owner.model,self,80)
+        self.wheel_delta = 0
+        self.stage.installEventFilter(self)
+        self.film.viewport().installEventFilter(self)
         self.film.setSelectionMode(QAbstractItemView.ExtendedSelection)
         self.film.setSelectionModel(owner.gallery.selectionModel())
         self.film.doubleClicked.connect(owner.view_photo)
@@ -203,6 +202,21 @@ class Culling(QWidget):
         bar = self.film.horizontalScrollBar()
         if not self.owner.loading and bar.maximum()-bar.value()<400 and self.owner.view_mode.currentIndex()==2:
             self.owner.model.fetchMore()
+
+    def eventFilter(self,obj,event):
+        if event.type()==QEvent.Wheel and not event.modifiers():
+            amount = event.pixelDelta().y() or event.angleDelta().y()
+            if amount:
+                if self.wheel_delta*amount < 0:
+                    self.wheel_delta = 0
+                self.wheel_delta += amount
+                steps = int(self.wheel_delta/120)
+                self.wheel_delta -= steps*120
+                for _ in range(min(abs(steps),8)):
+                    self.go(-1 if steps>0 else 1)
+                event.accept()
+                return True
+        return super().eventFilter(obj,event)
 
     def go(self,delta):
         row = self.film.currentIndex().row()+delta

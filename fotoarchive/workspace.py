@@ -5,16 +5,17 @@ import calendar
 import json
 from collections import OrderedDict
 from PySide6.QtCore import QByteArray, QPoint, Qt, QTimer
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPalette, QColor, QShortcut
+from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QSlider,
     QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView)
 from .canvas import ElideLabel
 from .gallery import PhotoModel
 from .collection_ui import CollectionActions
+from .studio import Studio
 
 
-class Workspace(CollectionActions):
+class Workspace(Studio,CollectionActions):
     def workspace_init(self):
         self.people_records = []
         self.selected_people = []
@@ -49,7 +50,7 @@ class Workspace(CollectionActions):
         from .culling import Culling
         self.culling = Culling(self)
         self.mode_pages.addWidget(self.culling)
-        self.mode_layouts = [self.preferences.values.get('layout_mode',0),
+        self.mode_layouts = [self.preferences.values.get('studio_layout',3),
                              self.preferences.values.get('table_layout',3)]
         self.mode_sidebars = [self.preferences.values.get('sidebar',True),
                               self.preferences.values.get('table_sidebar',False),False]
@@ -73,9 +74,7 @@ class Workspace(CollectionActions):
         self.subfolders = QCheckBox('Включая подпапки')
         self.subfolders.setChecked(True)
         self.subfolders.toggled.connect(self.queue_filter)
-        self.sidebar_layout.insertWidget(1,self.subfolders)
         self.navigation_tabs = QTabWidget()
-        self.sidebar_layout.insertWidget(1,self.navigation_tabs,2)
         folder_page = QWidget()
         folder_layout = QVBoxLayout(folder_page)
         folder_layout.setContentsMargins(0,5,0,0)
@@ -129,6 +128,7 @@ class Workspace(CollectionActions):
         button.clicked.connect(lambda: self.map_toggle.setChecked(True))
         places_layout.addWidget(button)
         self.navigation_tabs.addTab(places_page,'Места')
+        self.install_rail(folder_layout)
         self.navigation_tabs.currentChanged.connect(lambda index: self.request_map() if index==2 else None)
         # A single settings menu replaces permanent maintenance controls.
         menu = QMenu(self)
@@ -140,9 +140,7 @@ class Workspace(CollectionActions):
             if label == 'Проверить обновления':
                 action.setToolTip(self.check_updates_button.toolTip())
         menu.addSeparator()
-        themes = menu.addMenu('Оформление')
-        for label,key in [('Как в Windows','system'),('Светлое','light'),('Тёмное','dark')]:
-            themes.addAction(label,lambda key=key:self.apply_theme(key))
+        self.studio_menu(menu)
         stacks = menu.addMenu('Стопки')
         stacks.addAction('Интервал серии…',self.configure_stacks)
         stacks.addAction('Свернуть все',lambda:self.set_expanded_stacks(set()))
@@ -155,7 +153,7 @@ class Workspace(CollectionActions):
         self.delegate.stackToggled.connect(self.toggle_stack)
         self.delegate.momentOpened.connect(self.open_video_moment)
         self.gallery.verticalScrollBar().valueChanged.connect(self.workspace_scrolled)
-        self.model.assetsReady.connect(lambda *_:self.update_month_header())
+        self.model.assetsReady.connect(self.update_month_header)
         self.face_save_button = QPushButton('Сохранить человека…')
         self.face_save_button.clicked.connect(self.save_person)
         self.face_panel.layout().itemAt(0).layout().insertWidget(1,self.face_save_button)
@@ -188,8 +186,10 @@ class Workspace(CollectionActions):
         self.map_widget.viewportChanged.connect(lambda:self.map_delay.start())
         state = self.preferences.values.get('browser_state',{})
         self.set_workspace_state(state)
+        # Both controls emit resize_thumbnails, which writes back the active layout.
+        # Restore the layout first so a non-default edge cannot replace it with 0.
+        self.layout_combo.setCurrentIndex(int(self.mode_layouts[0]))
         self.thumbnail_size.setValue(int(self.preferences.values.get('thumbnail_size',220)))
-        self.layout_combo.setCurrentIndex(int(self.preferences.values.get('layout_mode',0)))
         self.sidebar_toggle.setChecked(self.preferences.values.get('sidebar',True))
         self.pin_details.setChecked(self.preferences.values.get('pin_details',True))
         self.details_toggle.setChecked(self.preferences.values.get('details',False))
@@ -200,7 +200,7 @@ class Workspace(CollectionActions):
         geometry = self.preferences.values.get('window_geometry')
         if geometry:
             self.restoreGeometry(QByteArray.fromHex(geometry.encode()))
-        self.apply_theme(self.preferences.values.get('theme','system'),save=False)
+        self.apply_theme(self.preferences.values.get('studio_theme','polar'),save=False)
         if self.preferences.values.get('splitter_sizes'):
             self.splitter.setSizes(self.preferences.values['splitter_sizes'])
         self.resize_thumbnails()
@@ -329,6 +329,7 @@ class Workspace(CollectionActions):
         state['anchor'] = self.capture_anchor()
         self.mode_sidebars[self.active_view] = self.sidebar_toggle.isChecked()
         self.save_preferences(browser_state=state,thumbnail_size=self.thumbnail_size.value(),layout_mode=self.mode_layouts[0],
+                              studio_layout=self.mode_layouts[0],
                               view_mode=self.active_view,table_layout=self.mode_layouts[1],table_sidebar=self.mode_sidebars[1],
                               pick_collection=self.culling.target or self.preferences.values.get('pick_collection',''),
                               pin_details=self.pin_details.isChecked(),
@@ -340,8 +341,10 @@ class Workspace(CollectionActions):
         self.update_month_header()
         self.save_context_timer.start()
 
-    def update_month_header(self):
+    def update_month_header(self,first=None,last=None):
         index = self.gallery.currentIndex() if self.active_view==2 else self.gallery.indexAt(QPoint(12,12))
+        if first is not None and not first <= index.row() <= last:
+            return
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         captured = (asset or {}).get('captured_at')
         months = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь']
@@ -409,7 +412,7 @@ class Workspace(CollectionActions):
         for key,button in self.media_buttons.items():
             count = sum(event['media'].values()) if not key else event['media'].get(key,0)
             label = {'':'Все','photo':'Фото','video':'Видео'}[key]
-            button.setText(label if self.reference or self.search_box.text().strip() else f'{label} {count:,}'.replace(',',' '))
+            button.setToolTip(f'{label} · {count:,}'.replace(',',' '))
         self.refresh_people(event['people'])
 
     def choose_folder(self,item,*_):
@@ -515,13 +518,17 @@ class Workspace(CollectionActions):
         self.chips_layout.addStretch()
         self.chips_panel.setVisible(bool(entries))
         folder = filters['folder'] or 'Весь архив'
-        self.breadcrumbs.setText(folder.replace('/','  ›  ')+('  · с подпапками' if filters.get('folder') and filters['include_subfolders'] else ''))
+        title = (self.current_collection() or {}).get('name') or folder.rsplit('/',1)[-1]
+        self.breadcrumbs.setText('Результаты поиска' if self.search_box.text().strip() or self.reference else title)
+        self.breadcrumbs.setToolTip(folder.replace('/','  ›  '))
         for key,button in self.media_buttons.items():
             button.setChecked(key == filters['media_kind'])
 
     def focus_filter(self, widget, tab=None):
         if widget is not self.search_box:
             self.sidebar_toggle.setChecked(True)
+            if tab is None:
+                tab = 3
         if tab is not None:
             self.navigation_tabs.setCurrentIndex(tab)
         widget.setFocus(Qt.ShortcutFocusReason)
@@ -586,7 +593,7 @@ class Workspace(CollectionActions):
         self.gallery.preserve_view_position()
         self.sidebar_toggle.setChecked(self.mode_sidebars[mode])
         self.mode_pages.setCurrentIndex(int(mode==2))
-        for control in (self.layout_button,self.thumbnail_size):
+        for control in (self.layout_button,self.thumbnail_size,self.zoom_less,self.zoom_more):
             control.setVisible(mode!=2)
         if mode==2:
             self.culling.sync(self.collection_id)
@@ -594,7 +601,6 @@ class Workspace(CollectionActions):
             self.culling.film.setFocus()
         else:
             self.culling.clear()
-            self.gallery.setStyleSheet('QListView#photoGallery {background:#17191d;}' if mode==1 else '')
             self.layout_combo.setCurrentIndex(self.mode_layouts[mode])
             self.resize_thumbnails()
             self.gallery.setFocus()
@@ -874,28 +880,3 @@ class Workspace(CollectionActions):
         else:
             return False
         return True
-
-    def apply_theme(self,theme,save=True):
-        from .ui import STYLE
-        app = QApplication.instance()
-        dark = theme=='dark' or theme=='system' and app.styleHints().colorScheme()==Qt.ColorScheme.Dark
-        palette = QPalette()
-        for role,color in [(QPalette.Window,'#25292d' if dark else '#eef0f1'),(QPalette.WindowText,'#e5e9eb' if dark else '#26373d'),
-                           (QPalette.Base,'#202428' if dark else '#ffffff'),(QPalette.Text,'#e5e9eb' if dark else '#26373d'),
-                           (QPalette.Button,'#343a3e' if dark else '#f9fafb'),(QPalette.ButtonText,'#e5e9eb' if dark else '#26373d'),
-                           (QPalette.Highlight,'#177c70'),(QPalette.HighlightedText,'#ffffff')]:
-            palette.setColor(role,QColor(color))
-        app.setPalette(palette)
-        replacements = {'#f4f6f8':'#25292d','#24323c':'#e5e9eb','#133d38':'#b5ddd6','#233d3a':'#d6e8e4',
-                        '#d5dfe3':'#465156','#e1e6ea':'#465156','#74828b':'#a4b0b5','#eef5f3':'#364f4c',
-                        '#edf1f3':'#30383c','#bfccd0':'#617078','#f1f3f5':'#30383c','background: white':'background: #30363a',
-                        'background: #fff;':'background: #30363a;'}
-        style = STYLE
-        if dark:
-            for old,new in replacements.items():
-                style = style.replace(old,new)
-        style += '\nQTreeWidget,QListWidget { border:0; background:transparent; } QTabWidget::pane { border:0; } QPushButton:checked { background:#177c70; color:white; }'
-        app.setStyleSheet(style)
-        self.map_widget.set_theme(dark)
-        if save:
-            self.save_preferences(theme=theme)

@@ -75,7 +75,7 @@ class PhotoDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         dark = option.palette.window().color().lightness() < 128
         outline = QPainterPath()
-        outline.addRoundedRect(QRectF(rect), 4, 4)
+        outline.addRoundedRect(QRectF(rect), 7, 7)
         p.fillPath(outline, QColor('#25292c' if dark else '#e0e3e4'))
         pixmap = index.data(PhotoModel.PixmapRole)
         if pixmap:
@@ -85,15 +85,21 @@ class PhotoDelegate(QStyledItemDelegate):
             p.drawPixmap(rect.x()+(rect.width()-scaled.width())//2,rect.y()+(rect.height()-scaled.height())//2,scaled)
             p.restore()
         if selected:
-            p.setPen(QPen(QColor('#159e8f'),3))
+            accent = option.palette.highlight().color()
+            p.setPen(QPen(accent,2))
             p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(rect.adjusted(1,1,-1,-1), 4, 4)
-            p.fillRect(QRect(rect.right()-27,rect.top()+5,22,22),QColor('#147f72'))
-            p.setPen(Qt.white)
-            p.drawText(QRect(rect.right()-27,rect.top()+5,22,22),Qt.AlignCenter,'✓')
+            p.drawRoundedRect(rect,7,7)
+            check = QRect(rect.right()-28,rect.top()+7,21,21)
+            p.setPen(Qt.NoPen)
+            p.setBrush(accent)
+            p.drawEllipse(check)
+            p.setPen(QPen(option.palette.highlightedText().color(),2,Qt.SolidLine,Qt.RoundCap))
+            x,y = check.center().x(),check.center().y()
+            p.drawLine(x-5,y,x-2,y+3)
+            p.drawLine(x-2,y+3,x+5,y-4)
         if asset.get('stack_count',0) > 1:
             badge = self.badge(rect,asset,option.fontMetrics)
-            p.setBrush(QColor(74,88,96,205))
+            p.setBrush(QColor(20,25,36,212))
             p.setPen(Qt.NoPen)
             p.drawRoundedRect(badge,4,4)
             from .icons import draw_symbol

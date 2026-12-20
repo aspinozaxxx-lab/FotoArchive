@@ -1,0 +1,241 @@
+"""Bounded read sessions over the desktop catalogue, never over arbitrary paths."""
+from collections import OrderedDict
+from contextlib import closing
+from datetime import date
+import json
+from pathlib import Path
+import sqlite3
+from threading import Lock
+from time import monotonic
+
+from fotoarchive import collections_store
+from fotoarchive.browse_reader import BrowseViews
+from fotoarchive.catalog import Catalog, Filters
+from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
+from fotoarchive.search_session import SearchSession
+
+CARD = ('id','version','filename','folder','captured_at','media_kind','extension','width','height',
+        'duration_ms','timestamp_ms','stack_count','stack_key','stack_expanded')
+DETAIL = CARD + ('description','size','camera','geo_text','user_place')
+SORTS = ('newest','oldest','name','added')
+
+
+def string(data,key,size=256):
+    value = data.get(key,'')
+    if not isinstance(value,str) or len(value)>size or any(ord(c)<32 for c in value):
+        raise ValueError(key)
+    return value.strip()
+
+
+def number(value,lo=1,hi=2**53-1):
+    if type(value) is not int or not lo<=value<=hi:
+        raise ValueError('number')
+    return value
+
+
+def strings(data,key,limit):
+    arr = data.get(key,[])
+    if not isinstance(arr,list) or len(arr)>limit:
+        raise ValueError(key)
+    return [string({'s':x},'s',128) for x in arr]
+
+
+def filters(data):
+    args = {k:string(data,k,1024) for k in ('folder','extension','camera','date_from','date_to',
+                                             'media_kind','collection_id','place')}
+    if args['media_kind'] not in ('','photo','video'):
+        raise ValueError('type')
+    for key in ('date_from','date_to'):
+        if args[key] and date.fromisoformat(args[key]).year>=9999:
+            raise ValueError(key)
+    return Filters(**args,unknown_date=data.get('unknown_date') is True,has_gps=data.get('has_gps') is True)
+
+
+def project(row,keys):
+    return {k:row[k] for k in keys if k in row and row[k] not in ('',None)}
+
+
+def lookup(cat,asset_id,version):
+    result = cat.db.execute('''SELECT a.* FROM assets a WHERE id=? AND version=? AND present=1
+        AND metadata_ready=1 AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)''',
+        (asset_id,version)).fetchone()
+    if not result:
+        raise FileNotFoundError
+    return dict(result)
+
+
+def safe_file(path,root,suffixes):
+    path = Path(path).resolve(strict=True)
+    if not path.is_relative_to(root.resolve(strict=True)) or path.suffix.lower() not in suffixes or not path.is_file():
+        raise FileNotFoundError
+    return path
+
+
+class Files:
+    def __init__(self,cfg):
+        self.cfg = cfg
+        self.locks = [Lock() for _ in range(16)]
+
+    def get(self,kind,asset_id,version):
+        with closing(Catalog.open_reader(self.cfg)) as cat:
+            row = lookup(cat,asset_id,version)
+            if kind=='details':
+                return project(cat.media_units.asset_at(row),DETAIL)
+        if kind=='thumb':
+            if not row.get('thumbnail'):
+                raise FileNotFoundError
+            return safe_file(row['thumbnail'],self.cfg.data_dir/'thumbnails',{'.webp','.jpg','.png'})
+        path = safe_file(row['path'],self.cfg.root,SUPPORTED)
+        stat = path.stat()
+        if (stat.st_size,stat.st_mtime_ns)!=(row['size'],row['mtime_ns']):
+            raise FileNotFoundError
+        if kind=='original' or (kind=='video' and path.suffix.lower() in VIDEO_FORMATS):
+            return path
+        if kind!='preview' or path.suffix.lower() in VIDEO_FORMATS:
+            raise FileNotFoundError
+        from fotoarchive.media import PreviewCache
+        cache = self.cfg.data_dir/'previews'
+        with self.locks[asset_id%len(self.locks)]:
+            return safe_file(PreviewCache(cache,self.cfg.preview_budget).get(row),cache,{'.jpg'})
+
+
+def save_selection(cfg,data):
+    name = string(data,'name',120)
+    cid = string(data,'id',64)
+    selected = data.get('items')
+    if not isinstance(selected,list) or not 1<=len(selected)<=500:
+        raise ValueError('selection')
+    ids = []
+    for pair in selected:
+        if not isinstance(pair,list) or len(pair)!=2:
+            raise ValueError('selection')
+        ids.append(tuple(map(number,pair)))
+    # The only writable connection. No scanner, schema upgrades or file operations.
+    uri = (cfg.data_dir/'catalog.sqlite3').resolve().as_uri()+'?mode=rw'
+    with closing(sqlite3.connect(uri,uri=True,timeout=2)) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA foreign_keys=ON')
+        result = collections_store.edit(db,'add' if cid else 'create',cid,name,ids)
+        return result | dict(collections=collections_store.summary(db)['collections'])
+
+
+class Library:
+    """All view and model state lives on a single executor thread."""
+    def __init__(self,cfg):
+        self.cfg = cfg
+        self.views = self.encoder = self.index = None
+        self.searches = OrderedDict()
+        self.facets = None
+
+    def open(self):
+        if self.views is None:
+            self.views = BrowseViews(self.cfg)
+        return self.views.control
+
+    def close(self):
+        for sess in self.searches.values():
+            sess.catalog.close()
+        self.searches.clear()
+        if self.views:
+            self.views.close()
+            self.views = None
+        self.encoder = self.index = None
+
+    def status(self):
+        stats = self.open().state('startup_status',{}).get('stats',{})
+        return project(stats,('metadata','total','embeddings','faces','captions','errors'))
+
+    def warm_search(self):
+        """Only after sign-in, on a separate thread from directory browsing."""
+        cat = self.open()
+        if self.index is None:
+            from fotoarchive.search import SearchIndex
+            self.index = SearchIndex.open_reader(cat)
+        if self.encoder is None:
+            from fotoarchive.inference import Embedder
+            candidate = Embedder(self.cfg)
+            candidate.text('фотография')
+            self.encoder = candidate
+
+    def navigation(self):
+        cat = self.open()
+        db = cat.db
+        rev = cat.state('browse_revision')
+        if self.facets is None or self.facets[0]!=rev or monotonic()-self.facets[1]>300:
+            where = ' FROM assets WHERE present=1 AND metadata_ready=1 '
+            folders = [list(r) for r in db.execute('SELECT folder,count(*)'+where+'GROUP BY folder ORDER BY folder')]
+            cameras = [r[0] for r in db.execute('SELECT DISTINCT camera'+where+'ORDER BY camera') if r[0]]
+            formats = [r[0] for r in db.execute('SELECT DISTINCT extension'+where+'ORDER BY extension') if r[0]]
+            self.facets = rev,monotonic(),dict(folders=folders,cameras=cameras,formats=formats)
+        people = [dict(r) for r in db.execute('SELECT id,name FROM people ORDER BY name')]
+        return self.facets[2] | dict(people=people,collections=collections_store.summary(db)['collections'],
+                                     status=self.status())
+
+    def ranked(self,flt,query,similar,people,mode,offset):
+        cat = self.open()
+        key = (cat.state('browse_revision'),repr(flt),query,similar,tuple(people),mode)
+        if offset and key in self.searches:
+            self.searches.move_to_end(key)
+            return self.searches[key]
+        from fotoarchive.search import SearchIndex
+        if self.index is None:
+            self.index = SearchIndex.open_reader(cat)
+        else:
+            for table in (self.index.table,self.index.contexts,self.index.faces,self.index.scenes):
+                table.checkout_latest()
+        groups = []
+        if people:
+            import numpy as np
+            from fotoarchive.video_people import person_vectors
+            for pid in people:
+                vectors = [np.asarray(v,dtype=np.float32) for v in person_vectors(cat,pid)]
+                row = cat.db.execute('SELECT rejected FROM people WHERE id=?',(pid,)).fetchone()
+                if not vectors or not row:
+                    raise ValueError('person')
+                groups.append(dict(vectors=vectors,rejected=json.loads(row[0])))
+            vector = [v for group in groups for v in group['vectors']]
+        elif similar:
+            vector = cat.vector(similar)
+            if vector is None:
+                raise ValueError('embedding')
+        else:
+            if self.encoder is None:
+                self.warm_search()
+            vector = self.encoder.text(query)
+        reader = Catalog.open_reader(self.cfg)
+        try:
+            session = SearchSession(reader,self.index,1,flt,query,vector,[],mode='face' if people else 'semantic',
+                exclude_id=similar or None,face_groups=groups,people_mode=mode)
+        except Exception:
+            reader.close()
+            raise
+        if key in self.searches:
+            self.searches.pop(key).catalog.close()
+        self.searches[key] = session
+        while len(self.searches)>3:
+            self.searches.popitem(last=False)[1].catalog.close()
+        return session
+
+    def page(self,data):
+        self.open()
+        flt = filters(data)
+        offset = number(data.get('offset',0),0,10000000)
+        limit = number(data.get('limit',72),1,160)
+        q = string(data,'q',360)
+        people = strings(data,'people',8)
+        similar = number(data.get('similar',0),0)
+        if sum(map(bool,[q,similar,people]))>1:
+            raise ValueError('search mode')
+        if q or similar or people:
+            sess = self.ranked(flt,q,similar,people,'any' if data.get('any') else 'all',offset)
+        else:
+            sort = string(data,'sort',16) or 'newest'
+            if sort not in SORTS:
+                raise ValueError('sort')
+            opts = dict(stacks=data.get('stacks',True) is True,visual=True,seconds=5,versions=True,
+                        sort=sort,expanded=strings(data,'expanded',512))
+            cmd = dict(id=1,filters=vars(flt),presentation=opts)
+            _,sess,_ = self.views.select(cmd,lambda:False)
+        p = sess.page(offset=offset,limit=limit,expand=True)
+        return dict(items=[project(a,CARD) for a in p['items']],total=p['page_total'],
+                    more=bool(p['has_more']),offset=offset)

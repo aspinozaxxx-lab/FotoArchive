@@ -184,6 +184,7 @@ class CollectionActions:
                 self.duplicate_dialog.reload()
         elif kind in ('library_collections','library_collection_edit'):
             self.collections = event['collections']
+            self.update_recent()
             self.trash_button.setText('Корзина' + (f" · {event['trash_count']}" if event['trash_count'] else ''))
             cid = event.get('collection_id','')
             self.culling.sync(cid if event.get('operation')=='create' else '')

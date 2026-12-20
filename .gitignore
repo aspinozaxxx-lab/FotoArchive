@@ -30,3 +30,8 @@ previews/
 *.gguf
 *.safetensors
 *.pid
+account.json
+*.pem
+*.cer
+*.pfx
+*.key

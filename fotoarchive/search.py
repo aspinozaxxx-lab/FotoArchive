@@ -29,6 +29,20 @@ FACE_SCHEMA = pa.schema([(field.name, pa.list_(pa.float32(), 128) if field.name 
 
 
 class SearchIndex:
+    @classmethod
+    def open_reader(cls, catalog):
+        """Attach to existing indexes without migrations or an index writer."""
+        reader = cls.__new__(cls)
+        reader.catalog = catalog
+        reader.writer = reader.writing = None
+        reader.last_cleanup = time.monotonic()
+        reader.connection = lancedb.connect(str(catalog.cfg.data_dir / "vectors"))
+        reader.table = reader.connection.open_table("photos")
+        reader.contexts = reader.connection.open_table("places")
+        reader.faces = reader.connection.open_table("faces")
+        reader.scenes = reader.connection.open_table("video_descriptions")
+        return reader
+
     def __init__(self, catalog: Catalog):
         self.catalog = catalog
         self.writer = None

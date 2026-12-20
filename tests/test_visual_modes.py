@@ -87,6 +87,8 @@ def test_workspaces_share_gallery_pin_and_pick(qtbot,catalog):
     w=MainWindow(cfg,FakeBackend())
     qtbot.addWidget(w)
     w.show()
+    assert w.gallery.mosaic
+    w.layout_button.menu().actions()[0].trigger()
     w.on_event(dict(type='results',id=w.request_id,items=[photo(i+1) for i in range(12)],total=12))
     w.details_toggle.setChecked(True)
     w.pin_details.setChecked(True)
