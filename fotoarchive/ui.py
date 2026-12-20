@@ -72,6 +72,8 @@ class Backend(QObject):
         self.reader = BrowseReader(cfg, self.event.emit)
         from .library import LibraryReader
         self.library = LibraryReader(cfg, self.event.emit)
+        from .duplicates import DuplicateReader
+        self.duplicates = DuplicateReader(cfg,self.event.emit)
         self.browse_id = None
         self.process = context.Process(target=worker_main, args=(str(cfg.data_dir), self.commands, self.events, self.shutdown, self.interactive_state, self.remote_lifetime), daemon=False)
         self.process.start()
@@ -126,6 +128,8 @@ class Backend(QObject):
                 if event['type'] == 'ready':
                     self.reader.enable()
                     self.library.enable()
+                if event['type'] in ('ready','index_done','scan_done','trash_done','rotation_changed'):
+                    self.duplicates.request()
                 self.event.emit(event)
             except queue.Empty:
                 break
@@ -137,6 +141,7 @@ class Backend(QObject):
         self.remote_lifetime[1] = 0
         self.timer.stop()
         self.reader.close()
+        self.duplicates.close()
         self.library.close()
         self.shutdown.set()
         # The window closes immediately; the owner process finishes its current file and exits safely.

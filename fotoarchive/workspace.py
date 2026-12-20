@@ -119,6 +119,7 @@ class Workspace(CollectionActions):
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
         for label, callback in [('Добавить папки…',self.add_folder),('Проверить обновления',self.check_updates),
+                                ('Точные дубликаты…',self.show_duplicates),
                                 ('Поворот фото…',self.orientation_dialog),('Модели…',self.models_dialog)]:
             action = menu.addAction(label,callback)
             if label == 'Проверить обновления':

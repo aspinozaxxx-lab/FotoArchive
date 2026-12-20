@@ -13,6 +13,8 @@ class CollectionActions:
         self.collection_id = ''
         self.collections = []
         self.collections_dialog = self.trash_dialog = self.trash_progress = None
+        self.duplicates = self.duplicate_dialog = None
+        self.duplicate_error = ''
         self.collections_button = QPushButton(symbol_icon('collection'),'Подборки')
         self.collections_button.clicked.connect(self.show_collections)
         header.addWidget(self.collections_button)
@@ -76,6 +78,15 @@ class CollectionActions:
         self.trash_dialog.exec()
         self.trash_dialog.deleteLater()
         self.trash_dialog = None
+
+    def show_duplicates(self):
+        from .duplicate_dialog import DuplicateDialog
+        self.duplicate_dialog = DuplicateDialog(self)
+        if hasattr(self.backend,'duplicates'):
+            self.backend.duplicates.request()
+        self.duplicate_dialog.exec()
+        self.duplicate_dialog.deleteLater()
+        self.duplicate_dialog = None
 
     def open_collection(self, cid):
         self.current_person_id = None
@@ -143,7 +154,8 @@ class CollectionActions:
     def start_trash(self,operation,items,parent):
         if self.trash_progress or not items:
             return
-        label = dict(move='Перемещение в корзину',restore='Восстановление',purge='Окончательное удаление')[operation]
+        label = dict(move='Перемещение в корзину',restore='Восстановление',purge='Окончательное удаление',
+                     duplicates='Проверка содержимого и перемещение копий')[operation]
         dialog = QProgressDialog(label,'',0,len(items),parent)
         dialog.setWindowTitle('FotoArchive')
         dialog.setCancelButton(None)
@@ -162,7 +174,12 @@ class CollectionActions:
             self.trash_progress.deleteLater()
             self.trash_progress = None
             return False
-        if kind in ('library_collections','library_collection_edit'):
+        if kind in ('duplicate_groups','duplicate_error'):
+            self.duplicates = event.get('groups')
+            self.duplicate_error = event.get('message','')
+            if self.duplicate_dialog:
+                self.duplicate_dialog.reload()
+        elif kind in ('library_collections','library_collection_edit'):
             self.collections = event['collections']
             self.trash_button.setText('Корзина' + (f" · {event['trash_count']}" if event['trash_count'] else ''))
             cid = event.get('collection_id','')
@@ -199,11 +216,14 @@ class CollectionActions:
             if kind=='trash_done':
                 self.search(preserve_position=True)
                 self.backend.send(action='facets')
-                label = dict(move='В корзине',purge='Удалено окончательно',restore='Восстановлено')[event['operation']]
+                label = dict(move='В корзине',duplicates='Копий в корзине',purge='Удалено окончательно',restore='Восстановлено')[event['operation']]
                 self.message.setText(f"{label} — {event['success']}.")
+            if self.duplicate_dialog:
+                self.duplicate_dialog.files.clearSelection()
+                self.duplicate_dialog.update_buttons()
             if kind=='trash_error' or event.get('failed'):
                 message = event.get('message') or f"Выполнено — {event['success']}. Ошибок — {event['failed']}.\n"+'\n'.join(event['errors'])
-                QMessageBox.warning(self.trash_dialog or self,'Корзина FotoArchive',message)
+                QMessageBox.warning(self.trash_dialog or self.duplicate_dialog or self,'Корзина FotoArchive',message)
         else:
             return False
         return True

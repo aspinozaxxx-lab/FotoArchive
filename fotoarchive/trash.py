@@ -213,19 +213,35 @@ class Trash:
 
 def run_batch(catalog, operation, items, emit, shutdown):
     store = Trash(catalog)
-    function = {'move':store.move,'restore':store.restore,'purge':store.purge}[operation]
+    if operation == 'duplicates':
+        from .duplicates import validate_copy
+        if len(items)<2 or len({i[0] for i in items})!=len(items) or len({i[2] for i in items})!=1:
+            raise ValueError('Выберите один файл для сохранения и его точные копии')
+        keep,identity = yield from validate_copy(catalog,items[0],shutdown)
+        items = items[1:]
+        emit(dict(type='trash_progress',done=1,total=len(items)+1))
+        function = store.move
+    else:
+        function = {'move':store.move,'restore':store.restore,'purge':store.purge}[operation]
     errors, success, last = [], 0, 0
-    for pos, (asset_id, guard) in enumerate(items,1):
+    for pos, item in enumerate(items,1):
+        asset_id, guard = item[:2]
         if shutdown.is_set():
             break
         try:
+            if operation == 'duplicates':
+                candidate,_ = yield from validate_copy(catalog,item,shutdown)
+                if (candidate['size']!=keep['size'] or candidate['path_key']==keep['path_key']
+                        or file_identity(Path(keep['path']),keep)!=identity):
+                    raise ValueError('Выбранный для сохранения файл изменился')
             function(asset_id,guard)
             success += 1
         except Exception as exc:
             asset = catalog.get(asset_id) or {}
             errors.append(f"{asset.get('filename',asset_id)} — {exc}")
         if time.monotonic() - last > 0.15:
-            emit(dict(type='trash_progress', done=pos, total=len(items)))
+            offset = int(operation=='duplicates')
+            emit(dict(type='trash_progress', done=pos+offset, total=len(items)+offset))
             last = time.monotonic()
             yield
     return dict(type='trash_done', operation=operation, success=success, failed=len(errors), errors=errors[:30])
