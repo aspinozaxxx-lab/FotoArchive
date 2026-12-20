@@ -38,9 +38,21 @@
     <button id="archive" class="on" data-icon="books">Весь архив</button>
     <button id="persons" data-icon="people">Люди</button>
     <button id="places" data-icon="place">Места</button>
-    <h3>Папки</h3>
+    <h3 id="folderTitle">Папки <span id="folderTotal"></span></h3>
     <input id="findFolder" type="search" placeholder="Найти папку" aria-label="Найти папку">
     <div id="folders"></div>
+    <section id="period" aria-label="Период съёмки">
+      <div class="row"><h3>Дата съёмки</h3><button id="allDates" type="button">Все даты</button></div>
+      <div id="interval" title="Перетащите границы или весь интервал. Shift и стрелки сдвигают выделение.">
+        <canvas id="histogram" aria-hidden="true"></canvas>
+        <div id="track"><div id="band"></div>
+          <div class="knob" id="startDay" role="slider" aria-label="Начало периода" tabindex="0"></div>
+          <div class="knob" id="endDay" role="slider" aria-label="Конец периода" tabindex="0"></div>
+        </div>
+      </div>
+      <div class="row" id="dates"><input id="fromDay" type="date" aria-label="Снято с"><input id="toDay" type="date" aria-label="Снято по"></div>
+      <label class="inline"><input id="noDate" type="checkbox">Без даты съёмки</label>
+    </section>
     <h3>Подборки</h3>
     <div id="collections"></div>
     <button id="add" data-icon="plus">В подборку</button>
@@ -74,7 +86,7 @@
   <label>Формат<select name="extension"><option value="">Любой</option></select></label>
   <label>Место<input id="location" name="place" type="search" placeholder="Город или область"></label>
   <label class="inline"><input type="checkbox" name="has_gps">Только с координатами</label>
-  <div class="row"><button id="reset" type="button">Сбросить</button><button class="primary">Применить</button></div>
+  <div class="row"><button id="resetFilters" type="button">Сбросить</button><button class="primary">Применить</button></div>
 </form></dialog>
 <dialog id="people"><div class="row"><h2>Люди</h2><button data-close data-icon="x" title="Закрыть"></button></div>
   <div id="names"></div><label class="inline"><input type="checkbox" id="any">Хотя бы один из выбранных</label>

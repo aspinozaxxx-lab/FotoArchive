@@ -66,9 +66,12 @@ class SearchSession:
             with catalog.db:
                 from .presentation import SORTS
                 order = SORTS.get(self.presentation_options.get('sort'), SORTS['newest'])
+                # Avoid walking the date index of the entire archive and
+                # fetching every asset just to discard unrelated folders.
+                source = 'assets INDEXED BY assets_folder' if filters.folder else 'assets'
                 catalog.db.execute(f"""INSERT INTO active_search(asset_id,file_version,ordinal)
                     SELECT id,version,row_number() OVER (ORDER BY {order})-1
-                    FROM assets WHERE {where}""", params)
+                    FROM {source} WHERE {where}""", params)
             self.total = catalog.db.execute("SELECT count(*) FROM active_search").fetchone()[0]
             self.metadata_count = catalog.db.execute(
                 "SELECT count(*) FROM assets WHERE present=1 AND metadata_ready=1").fetchone()[0]

@@ -58,8 +58,10 @@ class Filters:
                 escaped = folder.replace("'", "''")
                 clauses.append(f"(folder = '{escaped}' OR starts_with(folder, '{escaped}/'))")
             else:
-                clauses.append("(folder = ? OR substr(folder, 1, ?) = ?)")
-                params += [folder, len(folder) + 1, folder + "/"]
+                # With SQLite BINARY order the successor of '/' is '0'. This
+                # range includes children without matching 20070 or 2007-copy.
+                clauses.append("(folder = ? OR (folder >= ? AND folder < ?))")
+                params += [folder, folder + "/", folder + "0"]
         if self.unknown_date:
             clauses.append("captured_at IS NULL")
         else:

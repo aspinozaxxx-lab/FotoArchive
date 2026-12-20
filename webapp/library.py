@@ -12,6 +12,7 @@ from fotoarchive import collections_store
 from fotoarchive.browse_reader import BrowseViews
 from fotoarchive.catalog import Catalog, Filters
 from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
+from fotoarchive.navigation import navigation_counts
 from fotoarchive.search_session import SearchSession
 
 CARD = ('id','version','filename','folder','captured_at','media_kind','extension','width','height',
@@ -157,18 +158,26 @@ class Library:
             candidate.text('фотография')
             self.encoder = candidate
 
+    def counts(self,data):
+        flt = filters(data)
+        if flt.date_from and flt.date_to and flt.date_from>flt.date_to:
+            raise ValueError('date range')
+        counts = navigation_counts(self.open(),flt)
+        counts['folders'] = [[r['folder'],r['count']] for r in counts['folders']]
+        return counts
+
     def navigation(self):
         cat = self.open()
         db = cat.db
         rev = cat.state('browse_revision')
         if self.facets is None or self.facets[0]!=rev or monotonic()-self.facets[1]>300:
             where = ' FROM assets WHERE present=1 AND metadata_ready=1 '
-            folders = [list(r) for r in db.execute('SELECT folder,count(*)'+where+'GROUP BY folder ORDER BY folder')]
+            bounds = list(db.execute('SELECT min(substr(captured_at,1,10)),max(substr(captured_at,1,10))'+where).fetchone())
             cameras = [r[0] for r in db.execute('SELECT DISTINCT camera'+where+'ORDER BY camera') if r[0]]
             formats = [r[0] for r in db.execute('SELECT DISTINCT extension'+where+'ORDER BY extension') if r[0]]
-            self.facets = rev,monotonic(),dict(folders=folders,cameras=cameras,formats=formats)
+            self.facets = rev,monotonic(),dict(bounds=bounds,cameras=cameras,formats=formats)
         people = [dict(r) for r in db.execute('SELECT id,name FROM people ORDER BY name')]
-        return self.facets[2] | dict(people=people,collections=collections_store.summary(db)['collections'],
+        return self.facets[2] | self.counts({}) | dict(people=people,collections=collections_store.summary(db)['collections'],
                                      status=self.status())
 
     def ranked(self,flt,query,similar,people,mode,offset):
@@ -238,4 +247,5 @@ class Library:
             _,sess,_ = self.views.select(cmd,lambda:False)
         p = sess.page(offset=offset,limit=limit,expand=True)
         return dict(items=[project(a,CARD) for a in p['items']],total=p['page_total'],
+                    files=sess.total if sess.mode=='browse' else p['page_total'],
                     more=bool(p['has_more']),offset=offset)

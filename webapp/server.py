@@ -126,8 +126,10 @@ def create_app(account,cfg):
     public = {'/':'index.html','/app.js':'app.js','/studio.css':'studio.css','/iris.svg':'iris.svg'}
     reader = Library(cfg)
     ranked = Library(cfg)
+    tree = Library(cfg)
     files = Files(cfg)
     views = ThreadPoolExecutor(1,thread_name_prefix='browse')
+    navigation = ThreadPoolExecutor(1,thread_name_prefix='navigation')
     search = ThreadPoolExecutor(1,thread_name_prefix='search')
     media = ThreadPoolExecutor(4,thread_name_prefix='files')
     images = ThreadPoolExecutor(2,thread_name_prefix='decode')
@@ -178,7 +180,11 @@ def create_app(account,cfg):
         elif action=='navigation':
             if not warming:
                 warming.append(loop.run_in_executor(search,ranked.warm_search))
-            fn = reader.navigation
+            pool = navigation
+            fn = tree.navigation
+        elif action=='counts':
+            pool = navigation
+            fn = partial(tree.counts,await body(request))
         elif action=='status':
             fn = reader.status
         elif action=='collect':
@@ -216,8 +222,9 @@ def create_app(account,cfg):
         yield
         await asyncio.gather(warm,*warming,return_exceptions=True)
         await loop.run_in_executor(views,reader.close)
+        await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)
-        for pool in (views,media,images,search):
+        for pool in (views,media,images,search,navigation):
             pool.shutdown(cancel_futures=True)
 
     app = web.Application(client_max_size=65536,middlewares=[gate])
@@ -228,7 +235,7 @@ def create_app(account,cfg):
     app.router.add_post('/api/login',sessions.login)
     app.router.add_post('/api/logout',sessions.logout)
     app.router.add_get('/api/{name:me|status|navigation}',api)
-    app.router.add_post('/api/{name:page|collect}',api)
+    app.router.add_post('/api/{name:page|collect|counts}',api)
     app.router.add_get(r'/media/{kind:thumb|preview|details|original|video}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
     return app
 

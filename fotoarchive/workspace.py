@@ -8,7 +8,7 @@ from PySide6.QtCore import QByteArray, QPoint, Qt, QTimer
 from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QSlider,
-    QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView)
+    QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView, QHeaderView)
 from .canvas import ElideLabel
 from .gallery import PhotoModel
 from .collection_ui import CollectionActions
@@ -87,6 +87,13 @@ class Workspace(Studio,CollectionActions):
         self.folder_find.textChanged.connect(lambda:self.folder_filter_timer.start())
         folder_layout.addWidget(self.folder_find)
         self.folder_tree = QTreeWidget()
+        self.folder_tree.setColumnCount(2)
+        self.folder_tree.setIndentation(14)
+        self.folder_tree.header().setStretchLastSection(False)
+        self.folder_tree.header().setMinimumSectionSize(12)
+        self.folder_tree.header().setSectionResizeMode(0,QHeaderView.Stretch)
+        self.folder_tree.header().setSectionResizeMode(1,QHeaderView.Fixed)
+        self.folder_tree.setColumnWidth(1,61)
         self.folder_tree.setHeaderHidden(True)
         self.folder_tree.setUniformRowHeights(True)
         self.folder_tree.itemClicked.connect(self.choose_folder)
@@ -364,35 +371,43 @@ class Workspace(Studio,CollectionActions):
                           viewport=self.map_widget.visible_bounds(),step=max(.0001,(e-w)/60))
 
     def fill_navigation(self,event):
-        folders = event['folders']
-        signature = tuple((r['folder'],r['count']) for r in folders)
-        if signature != self._folder_signature:
-            expanded = {key for key,item in getattr(self,'folder_items',{}).items() if item.isExpanded()}
-            self.folder_tree.clear()
-            root = QTreeWidgetItem(self.folder_tree,['Весь архив'])
-            root.setData(0,Qt.UserRole,'')
-            root.setExpanded(True)
-            items = {'':root}
-            counts = {}
-            for record in folders:
-                parts = record['folder'].split('/')
-                for i in range(1,len(parts)+1):
-                    key = '/'.join(parts[:i])
-                    counts[key] = counts.get(key,0)+record['count']
-                    if key not in items:
-                        item = QTreeWidgetItem(items['/'.join(parts[:i-1])],[parts[i-1]])
-                        item.setData(0,Qt.UserRole,key)
-                        item.setToolTip(0,key)
-                        items[key] = item
-            for key,item in items.items():
-                if key:
-                    item.setText(0,key.split('/')[-1]+f'  ·  {counts[key]:,}'.replace(',',' '))
-                    item.setExpanded(key in expanded)
-            self.folder_items = items
-            self._folder_signature = signature
-            self.filter_folder_tree(self.folder_find.text())
+        from .navigation import tree_counts
         current = self.folder_combo.currentData() or ''
-        if current in self.folder_items:
+        totals,direct = tree_counts(event['folders'],current)
+        recursive = self.subfolders.isChecked()
+        signature = tuple(totals.items()),recursive
+        if signature != self._folder_signature:
+            old_items = getattr(self,'folder_items',{})
+            expanded = {key for key,item in old_items.items() if item.isExpanded()}
+            tree = self.folder_tree
+            pos = tree.verticalScrollBar().value()
+            tree.setUpdatesEnabled(False)
+            try:
+                tree.clear()
+                items = {}
+                for key in sorted(totals):
+                    parent,_,label = key.rpartition('/')
+                    item = QTreeWidgetItem(items[parent] if key else tree,[label or 'Весь архив'])
+                    items[key] = item
+                    item.setData(0,Qt.UserRole,key)
+                    count = totals[key] if recursive or not key else direct.get(key,0)
+                    item.setText(1,f'{count:,}'.replace(',',' '))
+                    item.setTextAlignment(1,Qt.AlignRight|Qt.AlignVCenter)
+                    tip = (key or 'Весь архив')+f'\nФайлов с подпапками — {totals[key]:,}'.replace(',',' ')
+                    if key:
+                        tip += f'\nВ самой папке — {direct.get(key,0):,}'.replace(',',' ')
+                    item.setToolTip(0,tip)
+                    item.setToolTip(1,tip)
+                self.folder_items = items
+                self._folder_signature = signature
+                self.filter_folder_tree(self.folder_find.text())
+                for key in expanded | {''}:
+                    if key in items:
+                        items[key].setExpanded(True)
+                tree.verticalScrollBar().setValue(pos)
+            finally:
+                tree.setUpdatesEnabled(True)
+        if current in self.folder_items and self.folder_tree.currentItem()!=self.folder_items[current]:
             self.folder_tree.setCurrentItem(self.folder_items[current])
         self.timeline_combo.blockSignals(True)
         self.timeline_combo.clear()
@@ -527,8 +542,8 @@ class Workspace(Studio,CollectionActions):
     def focus_filter(self, widget, tab=None):
         if widget is not self.search_box:
             self.sidebar_toggle.setChecked(True)
-            if tab is None:
-                tab = 3
+            if self.filter_page.isAncestorOf(widget):
+                self.filter_page.ensureWidgetVisible(widget,0,5)
         if tab is not None:
             self.navigation_tabs.setCurrentIndex(tab)
         widget.setFocus(Qt.ShortcutFocusReason)
@@ -856,7 +871,7 @@ class Workspace(Studio,CollectionActions):
     def workspace_event(self,event):
         kind = event['type']
         if kind == 'library_navigation':
-            if event.get('serial')==self.navigation_serial:
+            if event.get('serial')==self.navigation_serial and not self.navigation_timer.isActive():
                 self.fill_navigation(event)
         elif kind == 'library_places':
             if event.get('serial')==self.map_serial:

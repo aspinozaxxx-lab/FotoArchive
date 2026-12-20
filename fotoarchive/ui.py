@@ -689,18 +689,22 @@ class MainWindow(Workspace, QMainWindow):
         panel = QFrame()
         self.sidebar = panel
         panel.setObjectName("rail")
-        panel.setMinimumWidth(204)
+        panel.setMinimumWidth(252)
         panel.setMaximumWidth(360)
         layout = QVBoxLayout(panel)
         self.sidebar_layout = layout
-        layout.setContentsMargins(9,12,9,6)
-        layout.setSpacing(4)
+        layout.setContentsMargins(9,6,9,5)
+        layout.setSpacing(2)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         content = QWidget()
-        form = QFormLayout(content)
-        form.setRowWrapPolicy(QFormLayout.WrapAllRows)
+        form = QVBoxLayout(content)
+        form.setContentsMargins(3,3,5,4)
+        form.setSpacing(4)
+        content.setObjectName('inlineFilters')
+        scroll.setObjectName('filterScroll')
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.folder_combo = QComboBox()
         self.folder_combo.addItem("Все выбранные папки", "")
         self.folder_combo.setParent(panel)
@@ -711,8 +715,15 @@ class MainWindow(Workspace, QMainWindow):
         self.media_combo.setParent(panel)
         self.media_combo.hide()
         self.media_combo.currentIndexChanged.connect(lambda _:self.search() if not self._restoring_controls else None)
-        self.date_enabled = QCheckBox("Период съёмки · EXIF")
-        form.addRow(self.date_enabled)
+        self.date_enabled = QCheckBox("Дата съёмки")
+        self.date_enabled.setToolTip("Ограничить период по дате съёмки из метаданных")
+        date_title = QHBoxLayout()
+        date_title.addWidget(self.date_enabled)
+        date_title.addStretch()
+        self.unknown = QCheckBox("Без даты")
+        self.unknown.setToolTip("Только файлы без известной даты съёмки")
+        date_title.addWidget(self.unknown)
+        form.addLayout(date_title)
         from PySide6.QtCore import QDate
         self.date_from = QDateEdit(QDate(2003, 1, 1))
         self.date_to = QDateEdit(QDate(2003, 12, 31))
@@ -724,33 +735,45 @@ class MainWindow(Workspace, QMainWindow):
         self.date_slider.rangeCommitted.connect(self.commit_dates)
         self.date_from.dateChanged.connect(self.edit_dates)
         self.date_to.dateChanged.connect(self.edit_dates)
-        form.addRow(self.date_slider)
-        form.addRow("Начало", self.date_from)
-        form.addRow("Конец", self.date_to)
+        form.addWidget(self.date_slider)
+        self.date_slider.setMaximumHeight(52)
+        dates = QHBoxLayout()
+        dates.setSpacing(3)
+        for field,title in ((self.date_from,'Начало периода'),(self.date_to,'Конец периода')):
+            field.setAccessibleName(title)
+            field.setToolTip(title)
+            field.setMinimumWidth(86)
+            field.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+            dates.addWidget(field,1)
+        form.addLayout(dates)
         self.slider_dates(self.date_slider.lower, self.date_slider.upper)
-        self.unknown = QCheckBox("Без даты съёмки")
-        form.addRow(self.unknown)
         self.unknown.toggled.connect(lambda checked: self.date_enabled.setChecked(False) if checked else None)
         self.date_enabled.toggled.connect(lambda checked: self.unknown.setChecked(False) if checked else None)
         self.format_combo = QComboBox()
         self.format_combo.addItem("Все форматы", "")
-        form.addRow("Формат", self.format_combo)
         self.camera_combo = QComboBox()
         self.camera_combo.addItem("Все камеры", "")
-        form.addRow("Камера", self.camera_combo)
-        scroll.setWidget(content)
-        self.filter_page = QWidget()
-        filters = QVBoxLayout(self.filter_page)
-        filters.setContentsMargins(0,4,0,0)
-        filters.addWidget(scroll,1)
-        filters.addWidget(self.complex_check)
-        apply = QPushButton("Применить фильтры")
+        for combo,title in ((self.format_combo,'Формат'),(self.camera_combo,'Камера')):
+            combo.setAccessibleName(title)
+            combo.setMinimumWidth(80)
+            combo.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+            form.addWidget(combo)
+        form.addWidget(self.complex_check)
+        commands = QHBoxLayout()
+        apply = QPushButton("Применить")
         apply.setObjectName("primary")
         apply.clicked.connect(self.search)
-        filters.addWidget(apply)
-        reset = QPushButton("Сбросить фильтры")
+        commands.addWidget(apply)
+        reset = QPushButton("Сбросить")
+        reset.setToolTip("Сбросить фильтры, включая папку и тип файлов")
         reset.clicked.connect(self.reset_filters)
-        filters.addWidget(reset)
+        commands.addWidget(reset)
+        form.addLayout(commands)
+        form.addStretch()
+        scroll.setWidget(content)
+        self.filter_page = scroll
+        scroll.setMinimumHeight(116)
+        scroll.setMaximumHeight(246)
         self.splitter.addWidget(panel)
 
     def build_gallery(self):
@@ -1032,7 +1055,9 @@ class MainWindow(Workspace, QMainWindow):
         self.date_enabled.setChecked(True)
 
     def commit_dates(self):
-        self.date_enabled.setChecked(True)
+        full = (self.date_slider.lower,self.date_slider.upper)==(self.date_slider.minimum,self.date_slider.maximum)
+        self.unknown.setChecked(False)
+        self.date_enabled.setChecked(not full)
         self.search()
 
     def filters(self):
@@ -1308,13 +1333,16 @@ class MainWindow(Workspace, QMainWindow):
                 actions.append(('Все кандидаты',lambda:self.verdict_combo.setCurrentIndex(0)))
             elif self.collection_id and len(entries)==1:
                 text = 'Подборка пока пуста. Вернитесь в каталог, выделите файлы и нажмите «В подборку».'
+            elif self.folder_combo.currentData() and not self.subfolders.isChecked():
+                text = 'В самой папке совпадений нет. Проверьте вложенные папки.'
+                actions.append(('Включить подпапки',lambda:self.subfolders.setChecked(True)))
             elif entries:
-                text = 'По этим условиям материалов не найдено. Попробуйте снять один из фильтров; остальные сохранятся.'
+                text = 'По этим условиям материалов не найдено. Попробуйте снять один из фильтров.'
             else:
                 text = 'Здесь пока нет готовых материалов. Добавьте папки или дождитесь подготовки каталога.'
                 actions.append(('Добавить папки',self.add_folder))
             if not self.loading:
-                actions += [('Снять: '+title,remove) for title,remove,_ in entries[:3]]
+                actions += [('Снять: '+title,remove) for title,remove,_ in entries[:3-len(actions)]]
             self.empty_label.setText(text)
             self.empty_actions_layout.addStretch()
             for title,callback in actions:

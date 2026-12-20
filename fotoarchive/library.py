@@ -1,6 +1,6 @@
 """Small catalogue UI records and bounded reads independent of GPU work."""
 from collections import OrderedDict, deque
-from dataclasses import replace
+from .navigation import navigation_counts
 import json
 import math
 import sqlite3
@@ -109,19 +109,7 @@ class Library:
         return key
 
     def navigation(self, filters):
-        from .catalog import Filters
-        # Folder totals describe sources; date density and media counters reflect
-        # the ordinary filters but not the selected media tab/date handles.
-        folders = [dict(row) for row in self.db.execute('''SELECT folder,count(*) count FROM assets
-            WHERE present=1 AND metadata_ready=1 GROUP BY folder ORDER BY folder''')]
-        base = replace(filters, media_kind='', date_from='', date_to='', unknown_date=False)
-        where, params = base.expression()
-        dates = [dict(row) for row in self.db.execute(f'''SELECT substr(captured_at,1,7) month,count(*) count
-            FROM assets WHERE {where} GROUP BY month ORDER BY month''', params)]
-        where, params = replace(filters, media_kind='').expression()
-        media = {row[0]: row[1] for row in self.db.execute(
-            f'SELECT media_kind,count(*) FROM assets WHERE {where} GROUP BY media_kind', params)}
-        return dict(folders=folders, dates=dates, media=media, people=self.people())
+        return navigation_counts(self.catalog,filters) | dict(people=self.people())
 
     def places(self, filters, viewport='', step=5, asset_sql=''):
         where, params = filters.expression()

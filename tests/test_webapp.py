@@ -111,6 +111,7 @@ def test_https_auth_boundaries(catalog,tmp_path):
                               'media/preview/1/1','media/original/1/1','media/video/7/1']:
                     assert (await get('/'+route)).status==401
                 assert (await post('login',auth,'https://attacker.test')).status==403
+                assert (await post('counts',{})).status==401
                 assert (await post('login',auth|dict(user='bogus'))).status==401
                 r = await post('login',auth)
                 assert r.status==200
@@ -118,6 +119,18 @@ def test_https_auth_boundaries(catalog,tmp_path):
                 assert token['secure'] and token['httponly'] and token['samesite']=='Strict'
                 assert (await post('page',{'limit':10000})).status==400
                 assert (await post('page',{})).status==200
+                nav = await (await get('/api/navigation')).json()
+                assert nav['bounds']==['2003-05-01','2004-05-01']
+                assert sum(n for _,n in nav['folders'])==10
+                args = dict(folder='2004',date_from='2004-05-01',date_to='2004-05-01')
+                matches = await (await post('counts',args)).json()
+                assert matches['folders']==[['2004/sub',1],['2004/sub/web',1]]
+                assert matches['media']=={'photo':2}
+                p = await (await post('page',args)).json()
+                assert p['files']==2 and p['total']==1 and p['items'][0]['stack_count']==2
+                videos = await (await post('counts',dict(folder='2004',media_kind='video'))).json()
+                assert videos['folders']==[['2003',1]] and videos['dates']==[]
+                assert (await post('counts',dict(date_from='2020-12-01',date_to='2020-01-01'))).status==400
                 assert (await post('collect',{'name':'one','items':[[1,1]]})).status==200
                 r = await get('/media/video/7/1',Range='bytes=1-3')
                 assert r.status==206 and await r.read()==b'ide'

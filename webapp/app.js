@@ -46,7 +46,7 @@ function applyTheme(v){
   document.documentElement.dataset.theme=v;$('theme').value=v;prefs.setItem('theme',v);
 }
 applyTheme(prefs.getItem('theme')==='orbit'?'orbit':'polar');
-$('theme').onchange=e=>applyTheme(e.target.value);
+$('theme').onchange=e=>{applyTheme(e.target.value);drawHistogram()};
 let logged=false,noticeTimer;
 function notify(msg){
   $('notice').textContent=msg;$('notice').hidden=false;clearTimeout(noticeTimer);
@@ -94,33 +94,52 @@ function resetSearch(){
   $('query').value='';
 }
 function setScope(k,v){
-  delete state.folder;delete state.collection_id;resetSearch();
+  delete state.folder;
+  if(k!=='folder')delete state.collection_id;
+  resetSearch();
   if(k)state[k]=v;
   closeRail();reload();
 }
 $('archive').onclick=()=>{
   Object.keys(state).filter(k=>!['stacks','sort'].includes(k)).forEach(k=>delete state[k]);
-  state.media_kind='';form.reset();$('findFolder').value='';
-  setScope();renderFolders();
+  state.media_kind='';form.elements.date_to.setCustomValidity('');form.reset();$('findFolder').value='';
+  setScope();
 };
 $('search').onsubmit=e=>{e.preventDefault();const query=$('query').value.trim();resetSearch();state.q=query;$('query').value=query;reload()};
 $('query').onsearch=()=>{if(!$('query').value&&state.q){resetSearch();reload()}};
 $('filter').onclick=()=>{
+  form.elements.date_to.setCustomValidity('');
   for(const n of form.elements)if(n.name){
     if(n.type==='checkbox')n.checked=!!state[n.name];else n.value=state[n.name]||'';
   }
   $('filters').showModal();
 };
+for(const name of ['date_from','date_to']){
+  form.elements[name].oninput=()=>{
+    form.elements.date_to.setCustomValidity('');
+    form.elements.unknown_date.checked=false;
+  };
+}
+form.elements.unknown_date.onchange=()=>{
+  if(form.elements.unknown_date.checked){
+    form.elements.date_to.setCustomValidity('');
+    form.elements.date_from.value='';form.elements.date_to.value='';
+  }
+};
 $('places').onclick=()=>{$('filter').click();$('location').focus()};
 form.onsubmit=e=>{
   e.preventDefault();
+  const {date_from:lo,date_to:hi}=form.elements;
+  if(lo.value&&hi.value&&lo.value>hi.value){
+    hi.setCustomValidity('Конец периода раньше начала');hi.reportValidity();return;
+  }
   for(const n of form.elements)if(n.name){
     const val=n.type==='checkbox'?n.checked:n.value.trim();if(val)state[n.name]=val;else delete state[n.name];
   }
   if(state.unknown_date){delete state.date_from;delete state.date_to}
   $('filters').close();closeRail();reload();
 };
-$('reset').onclick=()=>{form.reset();form.requestSubmit()};
+$('resetFilters').onclick=()=>{form.elements.date_to.setCustomValidity('');form.reset();form.requestSubmit()};
 $('persons').onclick=()=>{
   $('names').replaceChildren();$('any').checked=!!state.any;
   for(const p of nav.people||[]){
@@ -137,11 +156,166 @@ $('usePeople').onclick=()=>{
   $('people').close();closeRail();reload();
 };
 
+// Date arithmetic is in whole calendar days. Never turn a capture date into
+// a local-time instant (which would move it by one day in some time zones).
+const DAY=86400000;
+const day=s=>Math.floor(Date.parse(s+'T00:00:00Z')/DAY);
+const iso=d=>new Date(d*DAY).toISOString().slice(0,10);
+const clamp=(n,min,max)=>Math.max(min,Math.min(n,max));
+const periodBox=$('interval'),track=$('track');
+let minDay=0,maxDay=0,leftDay=0,rightDay=0,drag=null,rangeReady=false;
+let counterId=0,countsKey='',lastHistogram=[];
+function drawHistogram(){
+  const c=$('histogram'),w=c.clientWidth,h=c.clientHeight;
+  if(!w||!rangeReady)return;
+  const scale=window.devicePixelRatio||1;
+  c.width=w*scale;c.height=h*scale;
+  const ctx=c.getContext('2d');ctx.scale(scale,scale);
+  const stack=new Array(Math.max(1,Math.floor(w/3))).fill(0);
+  for(const {month,count} of lastHistogram){
+    if(!month)continue;
+    const pos=(day(month+'-01')-minDay)/Math.max(1,maxDay-minDay);
+    stack[clamp(Math.floor(pos*stack.length),0,stack.length-1)]+=count;
+  }
+  ctx.fillStyle=getComputedStyle(document.documentElement).getPropertyValue('--accent').trim();
+  const biggest=Math.sqrt(Math.max(1,...stack)),step=w/stack.length;
+  for(let i=0;i<stack.length;i++){
+    const height=h*Math.sqrt(stack[i])/biggest;
+    const d=minDay+(maxDay-minDay)*(i+.5)/stack.length;
+    ctx.globalAlpha=d>=leftDay&&d<=rightDay ? .66 : .18;
+    ctx.fillRect(i*step,h-height,Math.max(1,step-1),height);
+  }
+}
+function renderInterval(){
+  if(!rangeReady)return;
+  const percent=d=>100*(d-minDay)/Math.max(1,maxDay-minDay);
+  $('band').style.left=percent(leftDay)+'%';
+  $('band').style.width=(percent(rightDay)-percent(leftDay))+'%';
+  for(const [id,input,d,min,max] of [['startDay','fromDay',leftDay,minDay,rightDay],['endDay','toDay',rightDay,leftDay,maxDay]]){
+    const knob=$(id),field=$(input);
+    knob.style.left=percent(d)+'%';
+    knob.setAttribute('aria-valuemin',min);
+    knob.setAttribute('aria-valuemax',max);
+    knob.setAttribute('aria-valuenow',d);
+    knob.setAttribute('aria-valuetext',stamp(iso(d)));knob.title=stamp(iso(d));
+    field.min=iso(minDay);field.max=iso(maxDay);field.value=iso(d);
+  }
+  drawHistogram();
+}
+function syncInterval(){
+  $('noDate').checked=!!state.unknown_date;
+  $('period').classList.toggle('muted',!!state.unknown_date);
+  $('allDates').disabled=!(state.date_from||state.date_to||state.unknown_date);
+  if(!rangeReady||drag)return;
+  leftDay=state.date_from?clamp(day(state.date_from),minDay,maxDay):minDay;
+  rightDay=state.date_to?clamp(day(state.date_to),leftDay,maxDay):maxDay;
+  renderInterval();
+}
+function clearPeriod(){
+  delete state.date_from;delete state.date_to;delete state.unknown_date;
+}
+function useInterval(){
+  clearPeriod();
+  if(leftDay!==minDay||rightDay!==maxDay){
+    state.date_from=iso(leftDay);state.date_to=iso(rightDay);
+  }
+  reload();
+}
+$('allDates').onclick=()=>{clearPeriod();reload()};
+$('noDate').onchange=e=>{clearPeriod();if(e.target.checked)state.unknown_date=true;reload()};
+for(const id of ['fromDay','toDay']){
+  $(id).onchange=e=>{
+    const d=day(e.target.value);
+    if(!Number.isFinite(d)){syncInterval();return}
+    if(id==='fromDay')leftDay=clamp(d,minDay,rightDay);
+    else rightDay=clamp(d,leftDay,maxDay);
+    useInterval();
+  };
+}
+function shiftPeriod(lo,hi,amount){
+  const move=clamp(amount,minDay-lo,maxDay-hi);
+  leftDay=lo+move;rightDay=hi+move;
+}
+function dragPeriod(e){
+  if(!drag||drag.id!==e.pointerId)return;
+  const offset=Math.round((e.clientX-drag.x)*(maxDay-minDay)/drag.width);
+  if(drag.which==='range')shiftPeriod(drag.lo,drag.hi,offset);
+  else if(drag.which==='startDay')leftDay=clamp(drag.lo+offset,minDay,rightDay);
+  else rightDay=clamp(drag.hi+offset,leftDay,maxDay);
+  renderInterval();
+}
+periodBox.onpointerdown=e=>{
+  if(!rangeReady||drag||e.button!==0)return;
+  const rect=track.getBoundingClientRect(),width=Math.max(1,rect.width);
+  const x=e.clientX-rect.left,scale=width/Math.max(1,maxDay-minDay);
+  const l=(leftDay-minDay)*scale,r=(rightDay-minDay)*scale;
+  let which=Math.abs(x-l)<=Math.abs(x-r)?'startDay':'endDay';
+  if(x>l+9&&x<r-9)which='range';
+  if(l===r)which=(x<l||rightDay===maxDay)?'startDay':'endDay';
+  const jump=which!=='range'&&Math.min(Math.abs(x-l),Math.abs(x-r))>10;
+  drag={which,width,x:jump?rect.left+(which==='startDay'?l:r):e.clientX,lo:leftDay,hi:rightDay,id:e.pointerId};
+  if(which!=='range')$(which).focus({preventScroll:true});
+  periodBox.setPointerCapture(e.pointerId);periodBox.classList.add('dragging');
+  dragPeriod(e);e.preventDefault();
+};
+periodBox.onpointermove=dragPeriod;
+periodBox.onpointerup=e=>{
+  if(!drag||drag.id!==e.pointerId)return;
+  dragPeriod(e);drag=null;periodBox.classList.remove('dragging');useInterval();
+};
+periodBox.onlostpointercapture=periodBox.onpointercancel=()=>{
+  if(drag){drag=null;periodBox.classList.remove('dragging');syncInterval()}
+};
+periodBox.onkeydown=e=>{
+  if(!rangeReady||!['ArrowLeft','ArrowRight','ArrowDown','ArrowUp','Home','End'].includes(e.key))return;
+  e.preventDefault();
+  const amount=({Home:minDay-maxDay,End:maxDay-minDay,ArrowLeft:-1,ArrowDown:-1})[e.key]??1;
+  if(e.shiftKey)shiftPeriod(leftDay,rightDay,amount);
+  else if(e.target.id==='startDay')leftDay=clamp(leftDay+amount,minDay,rightDay);
+  else rightDay=clamp(rightDay+amount,leftDay,maxDay);
+  useInterval();
+};
+new ResizeObserver(drawHistogram).observe($('histogram'));
+
+function countOptions(){
+  const data={};
+  for(const k of ['folder','collection_id','date_from','date_to','unknown_date','media_kind','extension','camera','place','has_gps'])
+    if(state[k])data[k]=state[k];
+  return data;
+}
+function countResult(data){
+  nav.folders=data.folders;
+  nav.media=data.media;
+  lastHistogram=data.dates||[];
+  $('folderTotal').textContent=fmt(data.folders.reduce((sum,r)=>sum+r[1],0));
+  for(const b of all('[data-type]')){
+    const count=b.dataset.type?data.media?.[b.dataset.type]||0:Object.values(data.media||{}).reduce((a,b)=>a+b,0);
+    b.title=b.textContent+' · '+fmt(count);
+  }
+  renderFolders();drawHistogram();
+}
+async function refreshCounts(force=false){
+  if(!nav.folders)return;
+  const data=countOptions(),key=JSON.stringify(data);
+  if(!force&&key===countsKey)return;
+  countsKey=key;
+  const id=++counterId;
+  $('folderTitle').setAttribute('aria-busy','true');
+  try{
+    const counts=await request('/api/counts',data);
+    if(id===counterId)countResult(counts);
+  }catch{
+    if(id===counterId){countsKey='';notify('Не удалось обновить счётчики папок')}
+  }finally{if(id===counterId)$('folderTitle').removeAttribute('aria-busy')}
+}
+
 const opened=new Set();
 function renderFolders(){
   const needle=$('findFolder').value.toLocaleLowerCase().trim();
   const frag=document.createDocumentFragment(),tree=new Map();
-  for(const [path,count] of nav.folders||[]){
+  const folders=nav.folders||[];
+  const paths=state.folder?[...folders,[state.folder,0]]:folders;
+  for(const [path,count] of paths){
     const parts=path.split('/');let key='';
     parts.forEach((s,i)=>{
       const parent=key;key=parent?parent+'/'+s:s;
@@ -151,7 +325,8 @@ function renderFolders(){
     });
   }
   const visible=new Set(['']);
-  for(const [key,item] of tree){
+  for(const key of [...tree.keys()].sort()){
+    const item=tree.get(key);
     if(needle?!key.toLowerCase().includes(needle):!visible.has(item.parent))continue;
     const div=el('div','','folder');div.style.paddingLeft=Math.min(item.depth*10,50)+'px';
     const isOpen=opened.has(key);
@@ -162,8 +337,11 @@ function renderFolders(){
     });
     exp.className='expand';exp.disabled=!item.children;exp.title=isOpen?'Свернуть':'Раскрыть';
     const b=button('',()=>setScope('folder',key),'folder');b.title=key;
+    b.setAttribute('aria-label',key+' · '+fmt(item.count));
     b.classList.toggle('on',key===state.folder);
-    b.append(el('span',item.name),el('small',fmt(item.count)));
+    const sum=el('small',fmt(item.count));
+    sum.title='Число файлов с подпапками, включая все кадры в стопках';
+    b.append(el('span',item.name),sum);
     div.append(exp,b);frag.append(div);
   }
   $('folders').replaceChildren(frag);
@@ -180,11 +358,19 @@ function renderCollections(){
 }
 async function navigate(){
   nav=await request('/api/navigation');
+  if(nav.bounds?.every(Boolean)){
+    minDay=day(nav.bounds[0]);maxDay=day(nav.bounds[1]);rangeReady=true;
+    for(const field of [form.elements.date_from,form.elements.date_to]){
+      field.min=iso(minDay);field.max=iso(maxDay);
+    }
+  }
+  for(const field of [$('fromDay'),$('toDay')])field.disabled=!rangeReady;
+  syncInterval();
   for(const [key,items] of [['camera',nav.cameras],['extension',nav.formats]]){
     const field=form.elements[key];field.length=1;
     for(const text of items)field.add(new Option(text,text));
   }
-  renderFolders();renderCollections();tags();
+  countsKey='{}';countResult(nav);renderCollections();tags();refreshCounts();
 }
 $('stats').onclick=async()=>{
   $('numbers').textContent='Загружаю…';$('processing').showModal();
@@ -338,12 +524,23 @@ async function fetchPage(anchor=null){
     if(gen!==epoch)return;
     if(anchor)rows.length=anchor.start;
     rows.push(...p.items);total=p.total;more=p.more;
-    $('count').textContent=fmt(total)+(more?'+':'')+(state.stacks&&!state.q&&!state.similar&&!state.people?' карточек':' файлов');
+    const files=p.files??total;
+    $('count').textContent=fmt(files)+(more?'+':'')+' файлов'+(total!==files?' · '+fmt(total)+' карточек':'');
     progress.textContent='';
     if(!p.items.length){
       if(anchor){reload();return}
       if(more)progress.append(button('Продолжить поиск',()=>fetchPage()));
-      else if(!rows.length)progress.textContent='По этим условиям ничего не найдено';
+      else if(!rows.length){
+        progress.textContent=state.media_kind==='video'?'Нет видео по выбранным условиям':
+          state.media_kind==='photo'?'Нет фотографий по выбранным условиям':'По этим условиям ничего не найдено';
+        if(state.folder){
+          progress.append(button('Показать всё в этой папке',()=>{
+            const folder=state.folder;
+            Object.keys(state).filter(k=>!['stacks','sort'].includes(k)).forEach(k=>delete state[k]);
+            state.media_kind='';state.folder=folder;resetSearch();reload();
+          }));
+        }else progress.append(button('Показать весь архив',()=>$('archive').click()));
+      }
       return;
     }
     success=true;
@@ -396,7 +593,10 @@ function reload(anchor=null){
   }else rows=[];
   if(!anchor){expanded.clear();grid.replaceChildren();painted.clear();grid.style.height='0px';sc.scrollTop=0}
   $('metadata').replaceChildren();$('count').textContent='Загружаю…';
-  tags();renderFolders();renderCollections();if(!anchor)measure();fetchPage(anchor);
+  if(!anchor){
+    syncInterval();tags();renderFolders();renderCollections();measure();refreshCounts();
+  }
+  fetchPage(anchor);
 }
 function toggleDetails(show){
   $('details').hidden=!show;$('info').classList.toggle('on',show);
@@ -440,7 +640,7 @@ $('save').onsubmit=async e=>{
   e.preventDefault();const submit=e.currentTarget.querySelector('.primary');submit.disabled=true;
   try{
     const r=await request('/api/collect',{id:$('albums').value,name:$('albumName').value,items:selection.map(a=>[a.id,a.version])});
-    nav.collections=r.collections;renderCollections();$('basket').close();
+    nav.collections=r.collections;renderCollections();$('basket').close();refreshCounts(true);
     notify('Добавлено в подборку · '+r.changed);
   }catch{$('saveResult').textContent='Не удалось сохранить. Проверьте название и состав подборки.'}
   finally{submit.disabled=false}

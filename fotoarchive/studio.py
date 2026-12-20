@@ -3,7 +3,7 @@ from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QEvent
 from PySide6.QtGui import (QColor, QPainter, QPalette, QRadialGradient, QShortcut,
                            QKeySequence, QActionGroup, QPen)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QWidget)
+    QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QWidget)
 from .icons import symbol_icon
 
 THEMES = [('Полярное сияние','polar'),('Орбита','orbit'),('Как в Windows','system'),
@@ -112,7 +112,7 @@ class Studio:
         self.search_box.textEdited.connect(self.edit_query)
         QShortcut(QKeySequence('Ctrl+K'),self,activated=lambda:self.focus_filter(self.search_box))
         header.addWidget(self.search_box,1)
-        self.filters_button = self.icon_button('filters','Фильтры и проверка условий',True)
+        self.filters_button = self.icon_button('filters','Перейти к фильтрам под папками')
         self.filters_button.clicked.connect(self.toggle_filters)
         self.details_toggle = self.icon_button('details','Сведения',True)
         self.library_menu = self.icon_button('more','Меню и оформление')
@@ -177,9 +177,18 @@ class Studio:
         title.addWidget(add)
         rail.addLayout(title)
         folder_layout.addWidget(self.subfolders)
-        self.navigation_tabs.addTab(self.filter_page,'Фильтры')
         self.navigation_tabs.tabBar().hide()
-        rail.addWidget(self.navigation_tabs,1)
+        self.navigation_tabs.setMinimumHeight(128)
+        self.rail_splitter = QSplitter(Qt.Vertical)
+        self.rail_splitter.setObjectName('railDivider')
+        self.rail_splitter.setChildrenCollapsible(False)
+        self.rail_splitter.setHandleWidth(7)
+        self.rail_splitter.addWidget(self.navigation_tabs)
+        self.rail_splitter.addWidget(self.filter_page)
+        self.rail_splitter.setStretchFactor(0,1)
+        self.rail_splitter.setStretchFactor(1,0)
+        self.rail_splitter.setSizes([320,242])
+        rail.addWidget(self.rail_splitter,1)
         self.navigation_tabs.currentChanged.connect(self.sync_rail)
         self.sidebar_toggle.toggled.connect(self.sync_rail)
         self.collection_header(rail)
@@ -215,10 +224,8 @@ class Studio:
 
     def sync_rail(self,*_):
         page = self.navigation_tabs.currentIndex()
-        self.page_title.setText(['ПАПКИ','ЛЮДИ  /  К ПАПКАМ','МЕСТА  /  К ПАПКАМ','ФИЛЬТРЫ  /  К ПАПКАМ'][page])
-        self.filters_button.setChecked(page==3 and self.sidebar_toggle.isChecked())
-        if page < 3:
-            self.nav_group.button(page).setChecked(True)
+        self.page_title.setText(['ПАПКИ','ЛЮДИ  /  К ПАПКАМ','МЕСТА  /  К ПАПКАМ'][page])
+        self.nav_group.button(page).setChecked(True)
 
     def rail_page(self,index):
         self.navigation_tabs.setCurrentIndex(index)
@@ -231,12 +238,8 @@ class Studio:
             self.update_face_panel(save=True)
             self.search()
 
-    def toggle_filters(self,enabled):
-        self.sidebar_toggle.setChecked(True)
-        if enabled:
-            page = self.navigation_tabs.currentIndex()
-            self.before_filters = page if page!=3 else 0
-        self.navigation_tabs.setCurrentIndex(3 if enabled else getattr(self,'before_filters',0))
+    def toggle_filters(self):
+        self.focus_filter(self.date_slider)
 
     def studio_menu(self,menu):
         themes = menu.addMenu('Оформление')
@@ -305,7 +308,7 @@ def styles(bg,panel,soft,ink,muted,edge,accent,on):
     QPushButton#icon {{ background:transparent; padding:3px; }}
     QPushButton#icon:hover,QPushButton#icon:checked {{ background:{rgba(accent,32)}; }}
     QPushButton#icon::menu-indicator {{ width:0; }}
-    QPushButton#nav,QPushButton#caption,QPushButton#recent {{ background:transparent; text-align:left; padding:8px; }}
+    QPushButton#nav,QPushButton#caption,QPushButton#recent {{ background:transparent; text-align:left; padding:6px; }}
     QPushButton#caption {{ font-size:11px; font-weight:600; letter-spacing:1px; color:{muted}; }}
     QPushButton#recent {{ padding:5px 12px; }}
     QPushButton#nav:hover,QPushButton#recent:hover {{ background:{soft}; }}
@@ -330,6 +333,13 @@ def styles(bg,panel,soft,ink,muted,edge,accent,on):
     QTreeWidget::item:selected,QListWidget::item:selected {{ background:{rgba(accent,36)}; color:{accent}; }}
     QSplitter::handle {{ background:transparent; width:3px; }}
     QSplitter::handle:hover {{ background:{edge}; }}
+    QSplitter#railDivider::handle:vertical {{ height:7px; background:{edge}; margin:3px 2px; }}
+    QSplitter#railDivider::handle:vertical:hover {{ background:{accent}; }}
+    QWidget#inlineFilters {{ background:{rgba(panel,75)}; border-radius:8px; }}
+    QWidget#inlineFilters QDateEdit,QWidget#inlineFilters QComboBox {{ padding:4px 2px; font-size:12px; }}
+    QWidget#inlineFilters QPushButton {{ padding:5px 3px; }}
+    QWidget#inlineFilters QCheckBox {{ padding:2px 0; font-size:12px; }}
+    QTreeWidget::item {{ padding:4px 1px; }}
     QListView#photoGallery {{ border:0; background:{bg}; }}
     QSlider::groove:horizontal {{ height:4px; border-radius:2px; background:{edge}; }}
     QSlider::handle:horizontal {{ background:{accent}; width:14px; margin:-5px 0; border-radius:7px; }}
