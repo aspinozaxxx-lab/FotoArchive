@@ -37,6 +37,7 @@ class PhotoModel(QAbstractListModel):
         self.cache = OrderedDict()
         self.failed = OrderedDict()
         self.geometry = {}
+        self.identities = {}
         self.hover_thumbnail = None
         self.requested = set()
         self.pool = QThreadPool(self)
@@ -47,12 +48,13 @@ class PhotoModel(QAbstractListModel):
     def set_items(self, items):
         self.reset_result(items, len(items), False)
 
-    def reset_result(self, items, total, has_more, offset=0, loaded_count=0, geometry_prefix=None, layout_geometry=None):
+    def reset_result(self, items, total, has_more, offset=0, loaded_count=0, geometry_prefix=None, layout_geometry=None, layout_ids=None):
         self.pool.clear()
         self.requested.clear()
         self.failed.clear()
         self.beginResetModel()
         self.blocks.clear()
+        self.identities = dict(enumerate(layout_ids or ()))
         self.geometry = {row: size for row, size in self.geometry.items()
                          if geometry_prefix is not None and row < geometry_prefix}
         if layout_geometry is not None:
@@ -63,6 +65,7 @@ class PhotoModel(QAbstractListModel):
         self.known_total, self.has_more = total, has_more
         if items:
             self.blocks[offset] = items
+            self.remember_ids(offset,items)
             self.geometry.update((offset+i,(a.get('width',4),a.get('height',3))) for i,a in enumerate(items))
         self.endResetModel()
         self.countChanged.emit()
@@ -84,7 +87,12 @@ class PhotoModel(QAbstractListModel):
         if self.canFetchMore(parent):
             self.request_page(self.count)
 
-    def accept_page(self, offset, items, total, has_more, layout_geometry=None):
+    def remember_ids(self, offset, items):
+        for i, asset in enumerate(items,offset):
+            if 'id' in asset and 'version' in asset:
+                self.identities[i] = (asset['id'],asset['version'])
+
+    def accept_page(self, offset, items, total, has_more, layout_geometry=None, layout_ids=None):
         self.pending.discard(offset)
         self.known_total, self.has_more = total, has_more
         new_count = max(self.count, offset + len(items))
@@ -93,6 +101,9 @@ class PhotoModel(QAbstractListModel):
         # RowsInserted can synchronously ask the delegate for cell sizes. Make
         # dimensions and records available before publishing the new row count.
         self.blocks[offset] = items
+        if layout_ids is not None:
+            self.identities.update(enumerate(layout_ids))
+        self.remember_ids(offset,items)
         self.geometry.update((offset+i,(a.get('width',4),a.get('height',3))) for i,a in enumerate(items))
         if new_count > self.count:
             self.beginInsertRows(QModelIndex(), self.count, new_count - 1)
@@ -112,6 +123,7 @@ class PhotoModel(QAbstractListModel):
         self.known_total, self.has_more = total, has_more
         if regroup:
             self.blocks.clear()
+            self.identities.clear()
             self.pending.clear()
             if self.count > total:
                 self.beginRemoveRows(QModelIndex(), total, self.count - 1)

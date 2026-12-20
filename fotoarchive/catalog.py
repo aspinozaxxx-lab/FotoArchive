@@ -31,6 +31,7 @@ class Filters:
     min_megapixels: float = 0
     min_bytes: int = 0
     max_bytes: int = 0
+    collection_id: str = ""
 
     def expression(self, literal=False):
         clauses = ["present = 1", "metadata_ready = 1"]
@@ -44,6 +45,11 @@ class Filters:
                 clauses.append(f"{column} {operator} ?")
                 params.append(value)
 
+        if self.collection_id:
+            if literal:
+                raise ValueError('Resolve the collection against the catalogue first')
+            clauses.append("id IN (SELECT asset_id FROM collection_items WHERE collection_id=?)")
+            params.append(self.collection_id)
         if self.folder:
             folder = self.folder.replace("\\", "/").strip("/")
             if not self.include_subfolders:
@@ -272,7 +278,10 @@ class Catalog:
               AND j.status='pending')""")
 
     def register(self, path: Path):
+        from .folders import in_trash
         path = path.resolve()
+        if in_trash(self.cfg.root.resolve(), path):
+            raise ValueError('Нельзя индексировать корзину FotoArchive')
         relative = path.relative_to(self.cfg.root.resolve()).as_posix()
         info = path.stat()
         key = os.path.normcase(str(path))
@@ -584,6 +593,7 @@ class Catalog:
 
 def enumerate_source(cfg: Settings, skip_includes=()):
     """Yield bounded directory entries only in explicitly enabled subtrees."""
+    from .folders import in_trash
     root = cfg.root.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Источник недоступен: {root}. Каталог сохранён.")
@@ -598,7 +608,7 @@ def enumerate_source(cfg: Settings, skip_includes=()):
         stack = [selected]
         while stack:
             folder = stack.pop()
-            if folder in visited or folder in skip:
+            if folder in visited or folder in skip or in_trash(root, folder):
                 continue
             visited.add(folder)
             with os.scandir(folder) as entries:

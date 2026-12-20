@@ -116,7 +116,7 @@ class Backend(QObject):
         try:
             self.commands.put_nowait(message)
         except queue.Full:
-            self.event.emit({"type": "error", "message": "Очередь занята. Дождитесь текущей операции."})
+            self.event.emit({"type": "trash_error" if action=='trash' else "error", "message": "Очередь занята. Дождитесь текущей операции."})
 
     def poll(self):
         self.remote_lifetime[0] = time.monotonic()
@@ -241,6 +241,10 @@ class Viewer(QDialog):
         self.label = ElideLabel()
         self.label.setTextFormat(Qt.PlainText)
         top.addWidget(self.label, 1)
+        if self.box_owner and hasattr(self.box_owner,'show_add_menu'):
+            self.add_button = QPushButton(symbol_icon('add_collection'),'В подборку')
+            self.add_button.clicked.connect(lambda:self.box_owner.show_add_menu(self.add_button,self.asset) if self.asset else None)
+            top.addWidget(self.add_button)
         from .telegram_share import ShareButton
         self.share_button=ShareButton(cfg,lambda:self.asset,self)
         top.addWidget(self.share_button)
@@ -584,6 +588,7 @@ class MainWindow(Workspace, QMainWindow):
         self.forward_button.setToolTip('Вперёд · Alt+→')
         header.addWidget(self.back_button)
         header.addWidget(self.forward_button)
+        self.collection_header(header)
         header.addStretch()
         self.summary = QLabel("Открываю каталог…")
         self.summary.hide()
@@ -838,11 +843,12 @@ class MainWindow(Workspace, QMainWindow):
         self.result_label = QLabel("Фотографии")
         self.result_label.setObjectName("section")
         top.addWidget(self.result_label, 1)
+        self.selection_tools(top)
         self.refresh_results_button = QPushButton("Показать новые фото")
         self.refresh_results_button.setToolTip("Показать актуальный список с текущими фильтрами. Сканирование папок не запускается.")
         self.refresh_results_button.clicked.connect(self.search)
         policy = self.refresh_results_button.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)
+        policy.setRetainSizeWhenHidden(False)
         self.refresh_results_button.setSizePolicy(policy)
         self.refresh_results_button.hide()
         top.addWidget(self.refresh_results_button)
@@ -1033,6 +1039,7 @@ class MainWindow(Workspace, QMainWindow):
 
     def filters(self):
         return asdict(Filters(folder=self.folder_combo.currentData() or "", media_kind=self.media_combo.currentData() or '',
+            collection_id=self.collection_id,
             date_from=self.date_from.date().toString("yyyy-MM-dd") if self.date_enabled.isChecked() else "",
             date_to=self.date_to.date().toString("yyyy-MM-dd") if self.date_enabled.isChecked() else "",
             unknown_date=self.unknown.isChecked(), extension=self.format_combo.currentData() or "",
@@ -1136,6 +1143,7 @@ class MainWindow(Workspace, QMainWindow):
         self.search()
 
     def reset_filters(self):
+        self.collection_id = ''
         self._restoring_controls = True
         for combo in (self.folder_combo, self.media_combo, self.format_combo, self.camera_combo):
             combo.setCurrentIndex(0)
@@ -1172,7 +1180,7 @@ class MainWindow(Workspace, QMainWindow):
     def apply_search_page(self, page):
         self.page_total = page["page_total"]
         self.model.accept_page(page["offset"], page["items"], self.page_total, page.get("has_more", False),
-                               layout_geometry=page.get('layout_geometry'))
+                               layout_geometry=page.get('layout_geometry'),layout_ids=page.get('layout_ids'))
 
     def similar(self):
         if self.selected_asset:
@@ -1294,6 +1302,8 @@ class MainWindow(Workspace, QMainWindow):
             elif self.conditions and self.verdict_combo.currentData():
                 text = 'В этой группе пока нет материалов. Посмотрите всех кандидатов или продолжите проверку условий.'
                 actions.append(('Все кандидаты',lambda:self.verdict_combo.setCurrentIndex(0)))
+            elif self.collection_id and len(entries)==1:
+                text = 'Подборка пока пуста. Вернитесь в каталог, выделите файлы и нажмите «В подборку».'
             elif entries:
                 text = 'По этим условиям материалов не найдено. Попробуйте снять один из фильтров; остальные сохранятся.'
             else:
@@ -1499,7 +1509,7 @@ class MainWindow(Workspace, QMainWindow):
                 return
             if not event.get('saved'):
                 self._live_status_received = True
-        if self.workspace_event(event):
+        if self.collection_event(event) or self.workspace_event(event):
             return
         kind = event["type"]
         if kind == 'remote_status':
@@ -1561,7 +1571,8 @@ class MainWindow(Workspace, QMainWindow):
             self.model.reset_result(event["items"], self.page_total, event.get("has_more", False),
                                     offset=event.get('offset', 0), loaded_count=restore.get('loaded_count', 0) if restore else 0,
                                     geometry_prefix=stack_change['geometry_prefix'] if stack_change else None,
-                                    layout_geometry=restore.get('layout_geometry') if restore else None)
+                                    layout_geometry=restore.get('layout_geometry') if restore else None,
+                                    layout_ids=restore.get('layout_ids') if restore else None)
             self.clear_details()
             if event["items"]:
                 self.gallery.setCurrentIndex(self.model.index(restore['selected_row'] if restore else 0))
@@ -1578,6 +1589,7 @@ class MainWindow(Workspace, QMainWindow):
         elif kind == "verified":
             verdict = self.verdict_combo.currentData() or ""
             if verdict:
+                self.gallery.clearSelection()
                 self.view_id += 1
             total = event["groups"][verdict]
             if self.stacks_check.isChecked():
@@ -1679,6 +1691,7 @@ class MainWindow(Workspace, QMainWindow):
             names = {"metadata": "Подготовка каталога", "embedding": "Поисковый индекс", "caption": "Описание фотографии", "video": "Видео и звук", "query": "Сложный поиск", "faces": "Поиск лиц", "location": "Место съёмки", "orientation": "Проверка ориентации", "rotation": "Поворот и обновление поиска"}
             self.stage_label.setText(names.get(event["stage"], event["stage"]) + " · " + event["filename"])
         elif kind in {"catalog_ready", "ready", "scan_done", "index_done"}:
+            self.backend.send(action='library_collections')
             if "includes" in event:
                 self.cfg.includes = event["includes"]
             self.update_facets(event.get("facets", {}))

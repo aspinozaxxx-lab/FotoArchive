@@ -33,6 +33,8 @@ class Engine:
             raise RuntimeError("Этот каталог уже обрабатывается другим экземпляром приложения.") from exc
         try:
             self.catalog = Catalog(cfg)
+            from .trash import Trash
+            self.trash_errors = Trash(self.catalog).recover()
             self.catalog.recover()
             from .media_upgrade import apply
             apply(self.catalog)
@@ -81,7 +83,7 @@ class Engine:
 
     def load_faces(self, asset_id, unit_id=None):
         asset = self.catalog.media_units.asset_at(self.catalog.get(asset_id), unit_id)
-        if not asset:
+        if not asset or not asset['present']:
             return []
         unit_id = asset.get('unit_id')
         unit_done = self.catalog.db.execute("SELECT status FROM unit_jobs WHERE unit_id=? AND stage='faces'", (unit_id,)).fetchone() if unit_id else None
@@ -364,7 +366,11 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
         last_status = 0
         last_saved_status = 0
         maintenance_needed = False
+        drain_outbox = bool(engine.catalog.db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone())
+        file_batch = None
         emit({"type": "ready", "facets": engine.catalog.facets(), "includes": cfg.includes})
+        if engine.trash_errors:
+            emit(dict(type='trash_error',message='Не удалось сверить корзину.\n'+'\n'.join(engine.trash_errors[:10])))
         while not shutdown.is_set():
             if pipeline.remote:
                 pipeline.remote.set_active(not paused)
@@ -384,6 +390,9 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                     pipeline.gpu_completed += 1
                     maintenance_needed = True
                 engine.index.collect_flush()
+                if drain_outbox and not engine.index.writing and not file_batch:
+                    # Incremental deletes/restores never require a full FTS/ANN rebuild.
+                    drain_outbox = engine.index.start_flush()
                 if pipeline.cpu.collect():
                     maintenance_needed = True
             except Exception as exc:
@@ -399,7 +408,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 engine.catalog.set_state('paused',paused)
                 emit({'type':'error','message':str(exc)})
             try:
-                command = commands.get(timeout=0 if reviewing is not None else 0.005 if (pipeline.scanning or checking or (not paused and cfg.local_enabled) or pipeline.cpu.pending) else 0.2)
+                command = commands.get(timeout=0 if file_batch or reviewing is not None else 0.005 if (pipeline.scanning or checking or (not paused and cfg.local_enabled) or pipeline.cpu.pending) else 0.2)
             except queue.Empty:
                 command = None
             if command:
@@ -411,6 +420,14 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 try:
                     if action == "stop":
                         break
+                    elif action == 'trash':
+                        if file_batch or pipeline.scanning or pipeline.inventory.counter:
+                            emit(dict(type='trash_error',message='Дождитесь окончания проверки папок или операции с корзиной.'))
+                        else:
+                            from .trash import run_batch
+                            file_batch = run_batch(engine.catalog,command['operation'],command['items'],emit,shutdown)
+                    elif file_batch and action in ('scan','check_updates','add_folder','add_folders','orientation_apply','orientation_undo'):
+                        emit(dict(type='error', message='Дождитесь завершения операции с корзиной.'))
                     elif action == 'clear_search':
                         checking.clear()
                         context = None
@@ -629,7 +646,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                         event = {"type": "search_page", "id": request_id, "view": command.get("view", 0),
                             **context.page(command.get("offset", 0), command.get("verdict", ""), expand=True), **context.counts()}
                         if command.get('layout_until'):
-                            event['layout_geometry'] = context.layout_geometry(command['layout_until'],command.get('verdict',''))
+                            event['layout_geometry'],event['layout_ids'] = context.layout_geometry(command['layout_until'],command.get('verdict',''),identities=True)
                         emit(event)
                     elif action == 'search_places' and context and request_id == context.request_id:
                         from .library import Library
@@ -650,6 +667,23 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                           "invalid_face_ids": getattr(exc, "invalid_face_ids", []),
                           "offset": command.get("offset"), "message": str(exc)})
                 # Consume pending user commands before starting another background GPU task.
+                continue
+            if file_batch:
+                try:
+                    next(file_batch)
+                    continue
+                except StopIteration as finished:
+                    result = finished.value
+                except Exception as exc:
+                    result = dict(type='trash_error',message=str(exc))
+                file_batch = None
+                checking.clear()
+                context = None
+                search_history.close()
+                pipeline.inventory.saved = engine.catalog.state('source_inventory',{})
+                last_status = 0
+                drain_outbox = True
+                emit(result)
                 continue
             if context and interactive_state is not None and context.request_id != interactive_state[0]:
                 checking.clear()

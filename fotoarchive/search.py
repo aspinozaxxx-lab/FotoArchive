@@ -209,9 +209,9 @@ class SearchIndex:
 
     def filter_where(self, filters):
         from dataclasses import replace
-        geographic = bool(filters.place or filters.geo_bounds or filters.has_gps)
-        where, _ = replace(filters, place='', geo_bounds='', has_gps=False).expression(literal=True)
-        if geographic:
+        resolve_ids = bool(filters.place or filters.geo_bounds or filters.has_gps or filters.collection_id)
+        where, _ = replace(filters, place='', geo_bounds='', has_gps=False, collection_id='').expression(literal=True)
+        if resolve_ids:
             sql, params = filters.expression()
             # Exact catalogue membership is applied BEFORE nearest neighbours.
             # No vector migration or re-embedding is needed for a map rectangle.

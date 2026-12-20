@@ -29,6 +29,24 @@ def draw_symbol(painter,name,rect,color):
     elif name=='original':
         line(13,3,21,3);line(21,3,21,11);line(21,3,11,13)
         line(8,5,3,5);line(3,5,3,21);line(3,21,19,21);line(19,21,19,16)
+    elif name in ('collection','add_collection'):
+        painter.drawRoundedRect(QRectF(3,6,18,15),2,2)
+        line(6,3,18,3)
+        if name=='add_collection':
+            line(8,13.5,16,13.5)
+            line(12,9.5,12,17.5)
+        else:
+            line(4,18,9,13)
+            line(9,13,16,20)
+            painter.drawEllipse(QRectF(14,9,3,3))
+    elif name=='trash':
+        line(3,6,21,6)
+        line(9,3,15,3)
+        line(5,6,6,21)
+        line(6,21,18,21)
+        line(18,21,19,6)
+        line(10,10,10,17)
+        line(14,10,14,17)
     elif name=='stack':
         painter.drawRoundedRect(QRectF(3,9,16,12),1.5,1.5)
         line(6,5,21,5);line(21,5,21,17);line(9,2,21,2)

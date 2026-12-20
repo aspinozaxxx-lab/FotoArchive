@@ -11,9 +11,10 @@ from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFor
     QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView)
 from .canvas import ElideLabel
 from .gallery import PhotoModel
+from .collection_ui import CollectionActions
 
 
-class Workspace:
+class Workspace(CollectionActions):
     def workspace_init(self):
         self.people_records = []
         self.selected_people = []
@@ -131,6 +132,7 @@ class Workspace:
         stacks.addAction('Свернуть все',lambda:self.set_expanded_stacks(set()))
         self.library_menu.setMenu(menu)
         self.gallery.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.install_selection()
         self.gallery.customContextMenuRequested.connect(self.gallery_menu)
         self.gallery.zoomRequested.connect(lambda delta:self.thumbnail_size.setValue(self.thumbnail_size.value()+delta))
         self.gallery.hoverVideo.connect(lambda asset:self.backend.send(action='library_storyboard',asset_id=asset['id'],version=asset['version']))
@@ -223,6 +225,7 @@ class Workspace:
         from PySide6.QtCore import QDate
         self._restoring_controls = True
         filters = state.get('filters',{})
+        self.collection_id = filters.get('collection_id','')
         for field,combo in [('folder',self.folder_combo),('media_kind',self.media_combo),('camera',self.camera_combo),('extension',self.format_combo)]:
             value = filters.get(field,'')
             index = combo.findData(value)
@@ -425,6 +428,10 @@ class Workspace:
                 child.widget().deleteLater()
         entries = []
         filters = self.filters()
+        self.update_selection()
+        if self.collection_id:
+            title = (self.current_collection() or {}).get('name','Подборка')
+            entries.append(('Подборка · '+title,self.clear_collection,self.show_collections))
         if filters['folder']:
             entries.append((filters['folder'],lambda:self.folder_combo.setCurrentIndex(0),lambda:self.focus_filter(self.folder_find,0)))
         if filters['media_kind']:
@@ -617,10 +624,22 @@ class Workspace:
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         if not asset:
             return
-        self.gallery.setCurrentIndex(index)
+        selection = self.gallery.selectionModel()
+        if selection.isSelected(index):
+            selection.setCurrentIndex(index,selection.SelectionFlag.NoUpdate)
+        else:
+            self.gallery.setCurrentIndex(index)
         menu = QMenu(self)
         menu.addAction('Открыть',lambda:self.view_photo(index))
         menu.addAction('Найти похожие',self.similar)
+        if items := self.selection_items():
+            menu.addSeparator()
+            self.add_actions(menu.addMenu(f'В подборку · {len(items)}'),self,items)
+            if self.collection_id:
+                menu.addAction('Убрать из подборки',self.remove_members)
+                menu.addAction('Экспорт всей подборки…',self.export_current)
+            menu.addAction(f'В корзину FotoArchive · {len(items)}\tDel',self.trash_selected)
+            menu.addSeparator()
         if asset.get('matched_moments'):
             from .video import timestamp_text
             moments = menu.addMenu('Найденные моменты')
@@ -636,6 +655,7 @@ class Workspace:
         menu.addAction('Открыть оригинал',self.external_open)
         menu.addAction('Показать в Проводнике',self.reveal)
         menu.exec(self.gallery.viewport().mapToGlobal(point))
+        menu.deleteLater()
 
     def refresh_people(self,people):
         chosen = {item.data(Qt.UserRole) for item in self.people_list.selectedItems()}

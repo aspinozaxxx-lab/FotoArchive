@@ -9,6 +9,8 @@ from uuid import uuid4
 
 
 def initialize_library(db):
+    from .collections_store import initialize
+    initialize(db)
     columns = {row[1] for row in db.execute('PRAGMA table_info(assets)')}
     for name, definition in [('user_place', "TEXT NOT NULL DEFAULT ''"),
                              ('user_latitude', 'REAL'), ('user_longitude', 'REAL')]:
@@ -173,7 +175,10 @@ class Library:
         from .catalog import Filters
         action = command['action'].removeprefix('library_')
         payload = {}
-        if action == 'navigation':
+        if action in ('collections', 'collection_edit', 'trash_list'):
+            from .collections_store import library_command
+            payload = library_command(self.catalog, action, command)
+        elif action == 'navigation':
             payload = self.navigation(Filters(**command.get('filters', {})))
         elif action == 'places':
             payload = self.places(Filters(**command.get('filters', {})),command.get('viewport',''),command.get('step',5))
@@ -254,6 +259,7 @@ class LibraryReader:
                         catalog.db.close()
                         catalog.db = sqlite3.connect(self.cfg.data_dir / 'catalog.sqlite3', timeout=3)
                         catalog.db.row_factory = sqlite3.Row
+                        catalog.db.execute('PRAGMA foreign_keys=ON')
                         catalog.db.create_function('lower', 1, lambda s: s.casefold() if s else '', deterministic=True)
                         from .media_units import MediaUnits
                         catalog.media_units = MediaUnits(catalog, initialize=False)

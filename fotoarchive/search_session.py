@@ -147,22 +147,28 @@ class SearchSession:
         # Their real aspect ratios must be known before Qt lays them out, or
         # loading a distant page silently leaves guessed cell widths behind.
         count = max(result['loaded_count'], (result['row']//self.PAGE_SIZE+1)*self.PAGE_SIZE)
-        result['layout_geometry'] = self.layout_geometry(count)
+        result['layout_geometry'], result['layout_ids'] = self.layout_geometry(count, identities=True)
         return result
 
-    def layout_geometry(self, count, verdict=''):
+    def layout_geometry(self, count, verdict='', identities=False):
         if self.presentation:
             self.presentation.build(verdict)
             kind = self.presentation.media_kind
             where,params = ('WHERE d.media_kind=?',[kind]) if kind else ('',[])
-            rows = self.catalog.db.execute('SELECT d.width,d.height FROM display_rows d '
+            rows = self.catalog.db.execute('SELECT d.width,d.height,d.asset_id,s.file_version FROM display_rows d '
+                'CROSS JOIN active_search s ON s.asset_id=d.asset_id '
                 +where+' ORDER BY d.position LIMIT ?',params+[count])
         else:
             where,params = ('s.verdict IS NULL',[]) if verdict=='pending' else ('s.verdict=?',[verdict]) if verdict else ('1',[])
-            rows = self.catalog.db.execute('''SELECT a.width,a.height FROM active_search s
+            rows = self.catalog.db.execute('''SELECT a.width,a.height,s.asset_id,s.file_version FROM active_search s
                 CROSS JOIN assets a ON a.id=s.asset_id WHERE a.present=1 AND s.file_version=a.version
                 AND '''+where+' ORDER BY s.ordinal LIMIT ?',params+[count])
-        # Dimensions only, no paths, captions, images or full catalogue records.
+        if identities:
+            geometry, ids = [], []
+            for w,h,key,version in rows:
+                geometry.append((w or 4,h or 3))
+                ids.append((key,version))
+            return geometry, ids
         return [(row[0] or 4,row[1] or 3) for row in rows]
 
     def _restore_flat_position(self, anchor):

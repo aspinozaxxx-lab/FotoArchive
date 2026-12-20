@@ -88,7 +88,13 @@ class BrowseViews:
         # Switching the tab selects a covering index in the display table.
         if options.get('stacks'):
             filters = replace(filters,media_kind='')
-        key = tuple(sorted(asdict(filters).items())) + tuple((k, options.get(k)) for k in ('sort', 'stacks', 'seconds', 'versions'))
+        fields = asdict(filters)
+        if filters.collection_id:
+            row = self.control.db.execute('SELECT revision FROM collections WHERE id=?', (filters.collection_id,)).fetchone()
+            fields['collection_revision'] = row[0] if row else -1
+        else:
+            fields.pop('collection_id')
+        key = tuple(sorted(fields.items())) + tuple((k, options.get(k)) for k in ('sort', 'stacks', 'seconds', 'versions'))
         self.cache_key = key
         self.cache_command = command
         if key in self.views:
@@ -245,7 +251,7 @@ class BrowseReader:
                         event = dict(type='search_page', id=command['id'], view=command.get('view', 0),
                             **session.page(command.get('offset', 0)), **session.counts())
                         if command.get('layout_until'):
-                            event['layout_geometry'] = session.layout_geometry(command['layout_until'])
+                            event['layout_geometry'],event['layout_ids'] = session.layout_geometry(command['layout_until'], identities=True)
                     event['read_seconds'] = time.perf_counter() - started
                     if not self.obsolete(generation):
                         self.emit(event)
