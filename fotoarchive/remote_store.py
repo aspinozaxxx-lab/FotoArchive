@@ -82,7 +82,9 @@ class Store:
         total += self.db.execute('SELECT coalesce(sum(length(result)),0) FROM jobs').fetchone()[0]
         # Retire a useful batch instead of oscillating at 100% for every photo.
         # A large active reserve remains protected even above the low watermark.
-        target = int(self.budget*.85) if total+extra>self.budget*.95 else self.budget
+        if total+extra <= self.budget*.95:
+            return
+        target = int(self.budget*.85)
         # Active queued inputs and results awaiting catalogue confirmation must
         # survive eviction. Expired sessions can reconstruct their queue.
         pinned = "j.status='running' OR (j.session=? AND (j.status='queued' OR (j.status='done' AND j.ack_session!=j.session)))"

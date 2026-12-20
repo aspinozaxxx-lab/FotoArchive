@@ -206,6 +206,9 @@ class Supervisor:
 def serve(supervisor, token, host='127.0.0.1', port=18765):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
+        # Send small JSON replies immediately after the headers on the SSH tunnel.
+        disable_nagle_algorithm = True
+
         def log_message(self, *_):
             pass  # No tokens, photo contents or original filenames in logs.
 
@@ -232,8 +235,12 @@ def serve(supervisor, token, host='127.0.0.1', port=18765):
                 elif len(path)==2 and path[0]=='blobs' and self.command in ('HEAD','PUT'):
                     if self.command=='PUT':
                         supervisor.store.put(path[1],data)
-                    if not supervisor.store.has(path[1]):
-                        raise FileNotFoundError()
+                    elif not supervisor.store.has(path[1]):
+                        # A normal cache miss is followed by a PUT on this connection.
+                        self.send_response(404)
+                        self.send_header('Content-Length','0')
+                        self.end_headers()
+                        return
                     result = {'cached':True}
                 elif self.command=='POST' and path==['results']:
                     result = dict(items=supervisor.store.ready(body['keys']),missing=supervisor.store.missing(body['keys']))

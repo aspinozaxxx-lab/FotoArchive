@@ -93,6 +93,19 @@ def test_store_idempotency_model_revision_and_restart(tmp_path):
     store.db.close()
 
 
+def test_cache_skips_eviction_scan_until_high_watermark(tmp_path):
+    store=Store(tmp_path, budget=10000)
+    queries=[]
+    store.db.set_trace_callback(queries.append)
+    try:
+        store.trim(9500)
+        assert not any('ORDER BY used' in q for q in queries)
+        store.trim(9501)
+        assert any('ORDER BY used' in q for q in queries)
+    finally:
+        store.db.close()
+
+
 def test_cache_budget_evicts_only_own_unpinned_objects(tmp_path):
     data=pack(photo_data()); blob=digest(data)
     store=Store(tmp_path,budget=len(data)+20)
@@ -138,6 +151,8 @@ def test_authenticated_http_upload_works_while_gpu_is_busy(tmp_path):
         assert client.post(url+'/lease',json=dict(session='testing-session-1',active=True)).ok
         supervisor.tick()
         data=pack(photo_data());blob=digest(data)
+        miss=client.head(url+'/blobs/'+blob)
+        assert miss.status_code==404 and miss.headers.get('Connection','').lower()!='close'
         assert client.put(url+'/blobs/'+blob,data=data).ok
         assert client.head(url+'/blobs/'+blob).ok
         job=client.post(url+'/jobs',json=dict(session='testing-session-1',blob=blob,stages={'embedding':EMBED_VERSION})).json()
