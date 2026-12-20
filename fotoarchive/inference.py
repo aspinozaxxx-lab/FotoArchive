@@ -23,6 +23,44 @@ class GPUUnavailable(RuntimeError):
     pass
 
 
+def create_session(ort, model, options, provider, gpu_options, cpu_only=False):
+    providers = ["CPUExecutionProvider"] if cpu_only else [(provider, gpu_options), "CPUExecutionProvider"]
+    try:
+        session = ort.InferenceSession(str(model), sess_options=options, providers=providers)
+    except Exception as exc:
+        if provider != 'DmlExecutionProvider' or cpu_only:
+            raise
+        raise GPUUnavailable(f'Не удалось запустить {model.name} на DirectML. {exc}') from exc
+    session.disable_fallback()
+    if not cpu_only and session.get_providers()[0] != provider:
+        raise GPUUnavailable(f'Модель {model.name} не запущена на видеокарте.')
+    return session
+
+
+def run_session(owner, name, feed):
+    """Recreate a lost DirectML session once, without retrying media errors."""
+    for attempt in range(2):
+        try:
+            return owner.sessions[name].run(None, feed)
+        except Exception as exc:
+            if owner.provider != 'DmlExecutionProvider' or not (
+                    isinstance(exc, UnicodeDecodeError) or
+                    type(exc).__module__.startswith('onnxruntime.') or
+                    'DXGI_ERROR_DEVICE' in str(exc)):
+                raise
+            if isinstance(exc, UnicodeDecodeError):
+                detail = exc.object.decode('cp1251', errors='replace')
+            else:
+                detail = str(exc)
+            if attempt:
+                raise GPUUnavailable(f'DirectML ({name}) не восстановился. {detail[:500]}') from exc
+        try:
+            owner.sessions.pop(name)
+            owner.reload_session(name)
+        except Exception as exc:
+            raise GPUUnavailable(f'Ошибка перезапуска DirectML ({name}). {exc}') from exc
+
+
 class Embedder:
     IMAGE_BATCH = 4
 
@@ -61,14 +99,12 @@ class Embedder:
             options_gpu = {"device_id": self.cfg.gpu_device}
             if self.provider == 'CUDAExecutionProvider':
                 options_gpu.update(use_tf32=0, cudnn_conv_algo_search='HEURISTIC')
-            providers = ["CPUExecutionProvider"] if self.cpu_test_only else [(self.provider, options_gpu), "CPUExecutionProvider"]
             model = self.cfg.data_dir / "models/siglip/onnx" / f"{tower}_model_fp16.onnx"
-            session = self.ort.InferenceSession(str(model), sess_options=options, providers=providers)
-            session.disable_fallback()
-            if not self.cpu_test_only and session.get_providers()[0] != self.provider:
-                raise GPUUnavailable("Модель не запущена на DirectML; автоматический переход на CPU запрещён.")
-            self.sessions[tower] = session
+            self.sessions[tower] = create_session(self.ort, model, options, self.provider, options_gpu, self.cpu_test_only)
         return self.sessions[tower]
+
+    def reload_session(self, name):
+        self._session(name)
 
     @staticmethod
     def _normalize(array):
@@ -98,7 +134,7 @@ class Embedder:
         inp = session.get_inputs()[0]
         if inp.type == "tensor(float16)":
             array = array.astype(np.float16)
-        outputs = session.run(None, {inp.name: array})
+        outputs = run_session(self, 'vision', {inp.name: array})
         names = [o.name for o in session.get_outputs()]
         name = "image_embeds" if "image_embeds" in names else "pooler_output"
         vectors = np.asarray(outputs[names.index(name)])
@@ -116,7 +152,7 @@ class Embedder:
         for inp in session.get_inputs():
             data = encoding.attention_mask if "mask" in inp.name else encoding.ids
             feed[inp.name] = np.array([data], dtype=np.int64)
-        outputs = session.run(None, feed)
+        outputs = run_session(self, 'text', feed)
         names = [o.name for o in session.get_outputs()]
         name = "text_embeds" if "text_embeds" in names else "pooler_output"
         return self._normalize(outputs[names.index(name)])

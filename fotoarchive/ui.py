@@ -1625,7 +1625,7 @@ class MainWindow(Workspace, QMainWindow):
                 self.source_inventory = event['inventory']
             total = self.source_inventory.get('total') or self.source_inventory.get('last_total') or stats.get('total',0)
             done = self.source_inventory.get('counts',{}).get('scanned',stats.get('metadata',0))
-            self.compact_status.setText(f"Каталог {done:,} / {total:,} · поиск {stats.get('embeddings',0):,} · лиц {stats.get('faces',0):,} · ошибок {stats.get('errors',0):,}".replace(',',' '))
+            self.compact_status.setText(f"Каталог {done:,} / {total:,} · поиск {stats.get('embeddings',0):,} · проверено на лица {stats.get('faces',0):,} · найдено лиц {stats.get('detected_faces',0):,} · ошибок {stats.get('errors',0):,}".replace(',',' '))
             pipeline = event.get('pipeline',{})
             self.show_library_check(pipeline.get('library_check'), event['paused'])
             if pipeline:
@@ -1643,8 +1643,8 @@ class MainWindow(Workspace, QMainWindow):
                 elif not event.get('local_enabled',True):
                     gpu = 'завершает текущее описание' if pipeline.get('caption_running') else 'локальная обработка выключена'
                 frames = stats.get('video_frames', {})
-                frame_text = (f"  ·  Кадры видео: поиск {frames.get('embedding', 0)}, лица {frames.get('faces', 0)}, "
-                              f"описания {frames.get('caption', 0)} из {frames['total']}") if frames.get('total') else ''
+                frame_text = (f"  ·  Кадры видео: поиск {frames.get('embedding', 0)} из {frames['total']}, "
+                              f"лица {frames.get('faces', 0)} из {frames['total']}") if frames.get('total') else ''
                 self.pipeline_label.setText(cpu + '  ·  GPU: ' + gpu + ('  ·  сканирование папок' if event.get('scanning') else '') + frame_text)
             if stats["metadata"] != self.last_metadata_count:
                 self.last_metadata_count = stats["metadata"]
@@ -1722,13 +1722,30 @@ class MainWindow(Workspace, QMainWindow):
         for key, (label, bar, name) in self.progress_bars.items():
             done = counts.get('scanned' if key == 'metadata' else key, self.latest_stats.get(key, 0))
             if ready:
-                label.setText(f"{name}  {done:,} / {total:,}".replace(',', ' '))
-                bar.setRange(0, max(1, total))
+                unreadable = counts.get('unreadable', 0)
+                target = total if key == 'metadata' else max(done, total-unreadable)
+                label.setText(f"{name}  {done:,} / {target:,}".replace(',', ' '))
+                bar.setRange(0, max(1, target))
                 bar.setValue(done)
                 tooltip = 'Все изображения (включая RAW) и видео во всех добавленных папках и их подпапках. Видео считается одним файлом.'
                 if key == 'metadata':
                     tooltip += (f"\nПросканировано: {done}. Готово к просмотру: {counts.get('metadata', 0)}."
                                 f" Не удалось прочитать: {counts.get('unreadable', 0)}. Подробности — в списке ошибок.")
+                else:
+                    stage = {'embeddings':'embedding','faces':'faces','captions':'caption','locations':'location'}[key]
+                    errors = self.latest_stats.get('stage_errors', {}).get(stage, 0)
+                    tooltip = (f"Готово файлов: {done:,} из {target:,}. Осталось: {target-done:,}. "
+                               f"Ошибок этапа: {errors:,}.\nНе удалось прочитать при добавлении: {unreadable:,}. "
+                               "Эти файлы исключены из расчёта.").replace(',', ' ')
+                    if key in ('embeddings', 'faces'):
+                        field = 'video_search_remaining' if key == 'embeddings' else 'video_faces_remaining'
+                        tooltip += f"\nСреди оставшихся файлов видео: {counts.get(field, 0)}."
+                    if key == 'faces':
+                        found = self.latest_stats.get('detected_faces', 0)
+                        tooltip += f"\nНайдено лиц: {found:,}. Один человек может встречаться на нескольких снимках и кадрах.".replace(',', ' ')
+                        label.setText(f"Лица  {done:,} / {target:,} · найдено {found:,}".replace(',', ' '))
+                    if key == 'embeddings':
+                        tooltip += "\nПоиск по опорным кадрам доступен до завершения описания видео со звуком."
             elif inventory.get('phase') == 'error':
                 label.setText('Каталог · подсчёт недоступен' if key == 'metadata' else f'{name}  {done:,} / ?'.replace(',', ' '))
                 bar.setRange(0, 1)

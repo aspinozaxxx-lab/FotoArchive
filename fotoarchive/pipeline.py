@@ -170,9 +170,9 @@ class ProcessingPipeline:
         cfg = self.engine.cfg
         if cfg.local_enabled:
             self.inputs.fill()
-        # A failed metadata job or the legacy frame rows of an AV job cannot
-        # produce a photo embedding. Neither should hold up the whole archive.
-        priority = bool(self.scanning or self.cpu.pending or self.inputs.pending or
+        # Sample video locally without interrupting the full audiovisual queue.
+        photo_inputs = any(not job.get('unit_id') for job, _ in self.inputs.pending.values())
+        priority = bool(self.scanning or self.cpu.pending or photo_inputs or
             (self.remote and self.remote.search_pending) or
             (not cfg.local_enabled and cfg.remote_enabled and self.catalog.db.execute("""
                 SELECT 1 FROM jobs j INDEXED BY jobs_ready JOIN assets a ON a.id=j.asset_id

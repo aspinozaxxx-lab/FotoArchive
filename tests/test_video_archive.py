@@ -82,6 +82,40 @@ def engine(tmp_path):
     obj.close()
 
 
+def test_search_can_finish_before_caption_and_late_sample_does_not_replace_av(engine):
+    from concurrent.futures import Future
+    cat=engine.catalog
+    aid,_=prepared_video(cat,11000)
+    _,av=claim(cat)
+    for timestamp in (0,10000):
+        frame=cat.next_job(('embedding',),video_search=True)
+        assert frame['timestamp_ms']==timestamp
+        cat.complete_embedding(frame,np.eye(1,768,dtype=np.float32)[0])
+        cat.finish_job(frame,.1)
+    assert cat.get(aid)['embed_version']==EMBED_VERSION
+    assert cat.get(aid)['caption_version'] is None
+    assert cat.next_job(('embedding',),video_search=True) is None
+    assert complete(cat,av,result(av))
+    cat.finish_job(av,.1,source='remote')
+    cat.finish_job(av,.1,source='remote')
+    assert engine.metrics.snapshot()['remote']['completed']==dict(video=1,embedding=1,faces=1,caption=1)
+    late=Future()
+    late.set_result({'error':'late frame'})
+    engine.pipeline.inputs.pending[late]=(frame,cat.get(aid))
+    engine.process_embedding_batch()
+    assert cat.stats()['errors']==0
+
+
+def test_video_response_can_be_used_for_two_identical_files():
+    from fotoarchive.video_worker import image_text
+    from fotoarchive.video_jobs import decode_result
+    encoded=image_text(Image.new('RGB',(16,16)))
+    data=dict(frames=[dict(thumbnail=encoded,faces=[])])
+    for _ in range(2):
+        assert decode_result(data)['frames'][0]['thumbnail'].size==(16,16)
+    assert data['frames'][0]['thumbnail']==encoded
+
+
 def test_segment_resume_rebuild_is_video_only_and_original_is_unchanged(engine):
     cat=engine.catalog
     asset_id,path=prepared_video(cat)

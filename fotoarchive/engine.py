@@ -134,6 +134,11 @@ class Engine:
             return None
         valid = []
         for job, asset, result in prepared:
+            if job.get('unit_id') and not self.catalog.db.execute("""
+                SELECT 1 FROM unit_jobs WHERE unit_id=? AND stage='embedding'
+                AND status='running' AND file_version=?""", (job['unit_id'],job['file_version'])).fetchone():
+                # A full AV result can supersede an in-flight sampled frame.
+                continue
             current = self.catalog.get(asset['id'])
             if not current or not current['present'] or current['version'] != job['file_version']:
                 continue
@@ -151,18 +156,20 @@ class Engine:
                 self.emit({'type':'job_error','message':f"{asset['filename']}: {exc}"})
         if valid:
             self.emit({'type':'working','stage':'embedding',
-                       'filename':f"{valid[0][1]['filename']} · {len(valid)} фото"})
+                       'filename':f"{valid[0][1]['filename']} · {len(valid)} изобр."})
             started = time.perf_counter()
             try:
                 vectors = self.embeddings().prepared_images([result['pixels'] for _, _, result in valid])
                 if len(vectors) != len(valid):
                     raise ValueError('Неполный результат обработки порции изображений')
             except Exception as exc:
+                if isinstance(exc, GPUUnavailable):
+                    self.embedder = None
+                    self.catalog.requeue_jobs([job for job, _, _ in valid])
+                    raise
                 for job, asset, result in valid:
                     self.catalog.finish_job(job, result.get('elapsed', 0), str(exc))
                     self.emit({'type':'job_error','message':f"{asset['filename']}: {exc}"})
-                if isinstance(exc, GPUUnavailable):
-                    raise
             else:
                 elapsed = (time.perf_counter()-started)/len(valid)
                 for (job, asset, result), vector in zip(valid, vectors):
@@ -222,11 +229,13 @@ class Engine:
             else:
                 self.catalog.complete_caption(job, result)
             self.catalog.finish_job(job, time.perf_counter() - start)
+        except GPUUnavailable:
+            self.face_models = self.embedder = None
+            self.catalog.requeue_jobs([job])
+            raise
         except Exception as exc:
             self.catalog.finish_job(job, time.perf_counter() - start, f"{type(exc).__name__}: {exc}")
             self.emit({"type": "job_error", "message": f"{asset['filename']}: {exc}"})
-            if isinstance(exc, GPUUnavailable):
-                raise
         self.flush_progress()
         return job
 
@@ -282,7 +291,8 @@ class ProgressReader:
             reader.db.set_progress_handler(lambda: int(self.shutdown.is_set()), 10000)
             reader.db.execute('BEGIN')
             revision = reader.state('source_inventory', {}).get('completed_at')
-            return reader.stats(), SourceInventory.counts(reader.db) if ready else {}, revision
+            counts = SourceInventory.counts(reader.db, cfg) if ready else {}
+            return reader.stats(counts), counts, revision
         except sqlite3.OperationalError:
             if not self.shutdown.is_set():
                 import logging

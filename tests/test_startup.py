@@ -27,10 +27,10 @@ def test_slow_progress_reader_does_not_block_dispatch_or_replace_new_inventory(t
     inventory=SourceInventory(catalog)
     shutdown,entered,release=Event(),Event(),Event()
     progress=ProgressReader(catalog,shutdown)
-    def counts(db):
+    def counts(db, cfg):
         entered.set()
         assert release.wait(5)
-        return {'scanned':5}
+        return {'scanned':5,'registered':5}
     monkeypatch.setattr(SourceInventory,'counts',staticmethod(counts))
     try:
         assert progress.snapshot(inventory)[0]['total']==5

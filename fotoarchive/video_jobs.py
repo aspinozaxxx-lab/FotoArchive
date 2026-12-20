@@ -13,13 +13,15 @@ def decode_result(result):
     import io
     from PIL import Image
     from .remote_jobs import decode_faces
+    # Multiple identical clips may share one remote response.
+    frames = []
     for frame in result['frames']:
-        frame['faces'] = decode_faces(frame['faces'])
+        faces = decode_faces(frame['faces'])
         with Image.open(io.BytesIO(base64.b64decode(frame['thumbnail'], validate=True))) as image:
             if max(image.size) > 320:
                 raise ValueError('Некорректная миниатюра видео')
-            frame['thumbnail'] = image.convert('RGB')
-    return result
+            frames.append(frame | dict(faces=faces, thumbnail=image.convert('RGB')))
+    return result | dict(frames=frames)
 
 
 class VideoJobs:

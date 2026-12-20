@@ -9,6 +9,7 @@ from fotoarchive.catalog import Catalog, Filters
 from fotoarchive.config import Settings
 from fotoarchive.engine import Engine
 from fotoarchive.search import SearchIndex
+import pytest
 
 
 def make_engine(tmp_path, count=20):
@@ -38,6 +39,31 @@ class PreparedEmbedder:
     def prepared_images(self, images):
         self.batches.append(len(images))
         return [np.ones(768, np.float32)/np.sqrt(768) for _ in images]
+
+
+def test_directml_session_reloaded_once_and_persistent_failure_requeues(tmp_path):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+    from fotoarchive.inference import run_session, GPUUnavailable
+    error = UnicodeDecodeError('utf-8', b'\xdd', 0, 1, 'invalid continuation byte')
+    first, second = Mock(), Mock()
+    first.run.side_effect = error
+    second.run.return_value = [123]
+    owner = SimpleNamespace(provider='DmlExecutionProvider', sessions={'yunet':first})
+    owner.reload_session = Mock(side_effect=lambda name: owner.sessions.update({name:second}))
+    assert run_session(owner,'yunet',{}) == [123]
+    owner.reload_session.assert_called_once_with('yunet')
+    second.run.side_effect = error
+    engine = make_engine(tmp_path, 1)
+    try:
+        engine.face_models = SimpleNamespace(process=lambda path: run_session(owner,'yunet',{}))
+        with pytest.raises(GPUUnavailable):
+            engine.process_one(('faces',))
+        assert engine.face_models is None
+        assert engine.catalog.db.execute("SELECT status FROM jobs WHERE stage='faces'").fetchone()[0]=='pending'
+        assert owner.reload_session.call_count==2
+    finally:
+        engine.close()
 
 
 def test_import_waits_for_search_commit_before_faces_and_descriptions(tmp_path, monkeypatch):

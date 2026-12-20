@@ -196,7 +196,12 @@ class PreviewCache:
             temp = Path(name)
             try:
                 image.save(temp, format="JPEG", quality=93)
-                os.replace(temp, target)
+                try:
+                    os.replace(temp, target)
+                except PermissionError:
+                    # A second reader may have published and opened this key.
+                    if not target.is_file():
+                        raise
             finally:
                 temp.unlink(missing_ok=True)
             if is_video and asset.get('unit_thumbnail'):
@@ -208,6 +213,10 @@ class PreviewCache:
                 save_thumbnail(image.copy(), Path(asset['unit_thumbnail']))
         try:
             os.utime(target, None)
+        except PermissionError:
+            # Windows can deny a last-used timestamp update while reading.
+            if not target.is_file():
+                raise
         except FileNotFoundError:
             # Another process may have retired an old entry between exists()
             # and touching it. Re-create it rather than failing recognition.

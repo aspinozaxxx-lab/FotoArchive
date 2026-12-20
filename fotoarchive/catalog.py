@@ -236,11 +236,7 @@ class Catalog:
         with self.db:
             self.db.execute("UPDATE jobs SET status='pending' WHERE status='running'")
             self.db.execute("UPDATE unit_jobs SET status='pending' WHERE status='running'")
-            # Prior versions could race with eviction of a shared preview. Only
-            # those reproducible cache misses are retried, not damaged originals.
-            for table in ('jobs','unit_jobs'):
-                self.db.execute(f"UPDATE {table} SET status='pending',error=NULL WHERE status='error' AND instr(error,?)>0 AND instr(error,'WinError 2')>0",
-                                (str(self.cfg.data_dir/'previews'),))
+            self.recover_inference_errors()
             from .media_units import UNIT_STAGES
             for stage, version in UNIT_STAGES.items():
                 self.db.execute("UPDATE unit_jobs SET status='pending',model_version=? WHERE stage=? AND model_version<>?", (version, stage, version))
@@ -252,6 +248,28 @@ class Catalog:
                 self.db.execute("UPDATE jobs SET status='pending',model_version=? WHERE stage=? AND model_version<>?", (version, stage, version))
         from .video_archive import schedule
         schedule(self)
+
+    def recover_inference_errors(self):
+        # Windows errors use repr(path) with doubled backslashes. Narrow the
+        # retry to our generated cache and to failed model calls, never sources.
+        cache = str(self.cfg.data_dir / 'previews') + os.sep
+        self.db.execute("""UPDATE jobs SET status='pending',error=NULL
+            WHERE status='error' AND error LIKE '%Peak allocation%536,870,912 bytes%'
+            AND asset_id IN (SELECT id FROM assets WHERE extension IN ('.psd','.psb'))""")
+        for table in ('jobs', 'unit_jobs'):
+            self.db.execute(f"""UPDATE {table} SET status='pending',error=NULL
+                WHERE status='error' AND (
+                    ((instr(error,?) OR instr(error,?)) AND
+                     (instr(error,'[WinError 2]') OR instr(error,'[WinError 5]') OR instr(error,'[WinError 32]')))
+                    OR (stage IN ('faces','location','embedding') AND error LIKE 'UnicodeDecodeError:%utf-8%')
+                    OR (stage='video' AND error LIKE 'argument should be a bytes-like object%Image%')
+                )""", (cache, cache.replace('\\', '\\\\')))
+        # Reset only the parents of failed frames that actually have work.
+        self.db.execute("""UPDATE jobs SET status='pending',error=NULL WHERE status='error'
+            AND stage IN ('embedding','faces','video') AND EXISTS (
+              SELECT 1 FROM units u JOIN unit_jobs j ON j.unit_id=u.id
+              WHERE u.asset_id=jobs.asset_id AND j.stage=jobs.stage AND j.file_version=jobs.file_version
+              AND j.status='pending')""")
 
     def register(self, path: Path):
         path = path.resolve()
@@ -318,14 +336,24 @@ class Catalog:
         return self.db.execute('SELECT 1 FROM assets WHERE id=? AND version=? AND present=1',
                                (job['asset_id'], job['file_version'])).fetchone() is not None
 
-    def next_job(self, stages=None, asset_id=None):
+    def next_job(self, stages=None, asset_id=None, *, video_search=False):
         row = None
         asset_clause = ' AND a.id=?' if asset_id is not None else ''
         for stage in (stages or ("metadata", "embedding", "location", "faces", "caption")):
+            if stage == 'embedding' and video_search:
+                # Sample the existing frame plan independently of slow AV captions.
+                # A clip with no pending frame must not block later jobs.
+                media_clause = """ AND (a.media_kind<>'video' OR EXISTS (
+                    SELECT 1 FROM units u JOIN unit_jobs f ON f.unit_id=u.id
+                    WHERE u.asset_id=a.id AND u.kind='frame' AND f.stage='embedding'
+                    AND f.status='pending' AND f.file_version=a.version))"""
+            elif stage in ('embedding', 'caption', 'faces'):
+                media_clause = " AND (a.media_kind<>'video' OR NOT EXISTS(SELECT 1 FROM jobs v WHERE v.asset_id=a.id AND v.stage='video'))"
+            else:
+                media_clause = ''
             row = self.db.execute("""SELECT j.asset_id,j.stage,j.file_version,j.model_version FROM jobs j
               JOIN assets a ON a.id=j.asset_id WHERE j.status='pending' AND j.stage=? AND a.present=1
-              AND j.file_version=a.version AND (j.stage='metadata' OR a.metadata_ready=1)"""+asset_clause+
-              (" AND (a.media_kind<>'video' OR NOT EXISTS(SELECT 1 FROM jobs v WHERE v.asset_id=a.id AND v.stage='video'))" if stage in ('embedding','caption','faces') else '') +
+              AND j.file_version=a.version AND (j.stage='metadata' OR a.metadata_ready=1)"""+asset_clause+media_clause+
               " ORDER BY j.asset_id LIMIT 1", [stage]+([asset_id] if asset_id is not None else [])).fetchone()
             if row:
                 break
@@ -497,15 +525,26 @@ class Catalog:
         rows = self.db.execute(f"SELECT * FROM assets WHERE {where} ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?", params + [limit, offset])
         return [dict(r) for r in rows], total
 
-    def stats(self):
+    def stats(self, inventory_counts=None):
         from .video_archive import pipeline_version
-        result = dict(self.db.execute("""SELECT count(*) total,sum(metadata_ready) metadata,
-          sum(embed_version=?) embeddings,sum(caption_version=? OR (media_kind='video' AND caption_version=?)) captions,
-          sum(face_version=?) faces,sum(geo_version=?) locations,
-          sum(metadata_ready=1 AND captured_at IS NULL) unknown_dates FROM assets NOT INDEXED WHERE present=1""",
-          (EMBED_VERSION, CAPTION_VERSION,pipeline_version(self.cfg), FACE_VERSION, GEO_VERSION)).fetchone())
+        if inventory_counts and inventory_counts['registered'] == self.db.execute(
+                "SELECT count(*) FROM assets WHERE present=1").fetchone()[0]:
+            result = {k:inventory_counts[k] for k in ('metadata','embeddings','captions','faces','locations','unknown_dates')}
+            result['total'] = inventory_counts['registered']
+        else:
+            result = dict(self.db.execute("""SELECT count(*) total,sum(metadata_ready) metadata,
+              sum(embed_version=?) embeddings,sum(caption_version=? OR (media_kind='video' AND caption_version=?)) captions,
+              sum(face_version=?) faces,sum(geo_version=?) locations,
+              sum(metadata_ready=1 AND captured_at IS NULL) unknown_dates FROM assets NOT INDEXED WHERE present=1""",
+              (EMBED_VERSION, CAPTION_VERSION,pipeline_version(self.cfg), FACE_VERSION, GEO_VERSION)).fetchone())
         result = {k: v or 0 for k, v in result.items()}
-        result["errors"] = self.db.execute("SELECT count(*) FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.status='error' AND a.present=1").fetchone()[0]
+        result['detected_faces'] = self.db.execute("""SELECT count(*) FROM faces f INDEXED BY faces_asset
+            JOIN assets a ON a.id=f.asset_id WHERE a.present=1 AND a.version=f.file_version
+            AND f.model_version=?""", (FACE_VERSION,)).fetchone()[0]
+        result['stage_errors'] = dict(self.db.execute("""SELECT j.stage,count(*) FROM jobs j
+            JOIN assets a ON a.id=j.asset_id WHERE j.status='error' AND a.present=1
+            AND j.file_version=a.version GROUP BY j.stage"""))
+        result["errors"] = sum(result['stage_errors'].values())
         result["pending"] = self.db.execute("SELECT count(*) FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.status IN ('pending','running') AND a.present=1 AND j.file_version=a.version").fetchone()[0]
         result["outbox"] = self.db.execute("SELECT count(*) FROM outbox").fetchone()[0]
         result['video_frames'] = {row['stage']: row['n'] for row in self.db.execute("SELECT j.stage,count(*) n FROM unit_jobs j JOIN units u ON u.id=j.unit_id JOIN assets a ON a.id=u.asset_id WHERE j.status='done' AND a.present=1 AND j.file_version=a.version GROUP BY j.stage")}
