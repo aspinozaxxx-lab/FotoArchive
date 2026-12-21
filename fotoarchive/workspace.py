@@ -189,8 +189,8 @@ class Workspace(Studio,CollectionActions):
         self.map_delay = QTimer(self)
         self.map_delay.setSingleShot(True)
         self.map_delay.setInterval(180)
-        self.map_delay.timeout.connect(self.request_map)
-        self.map_widget.viewportChanged.connect(lambda:self.map_delay.start())
+        self.map_delay.timeout.connect(self.map_settled)
+        self.map_widget.viewportChanged.connect(self.queue_map)
         state = self.preferences.values.get('browser_state',{})
         self.set_workspace_state(state)
         # Both controls emit resize_thumbnails, which writes back the active layout.
@@ -207,7 +207,7 @@ class Workspace(Studio,CollectionActions):
         geometry = self.preferences.values.get('window_geometry')
         if geometry:
             self.restoreGeometry(QByteArray.fromHex(geometry.encode()))
-        self.apply_theme(self.preferences.values.get('studio_theme','polar'),save=False)
+        self.apply_theme()
         if self.preferences.values.get('splitter_sizes'):
             self.splitter.setSizes(self.preferences.values['splitter_sizes'])
         self.resize_thumbnails()
@@ -269,6 +269,8 @@ class Workspace(Studio,CollectionActions):
         self.subfolders.setChecked(filters.get('include_subfolders',True))
         self.place_query.setText(filters.get('place',''))
         self.geo_bounds = filters.get('geo_bounds','')
+        if self.map_toggle.isChecked() and self.geo_bounds != self.map_widget.visible_bounds():
+            self.map_follow.setChecked(False)
         self.gps_check.setChecked(filters.get('has_gps',False))
         if filters.get('date_from') and filters.get('date_to'):
             lower,upper = date.fromisoformat(filters['date_from']),date.fromisoformat(filters['date_to'])
@@ -364,6 +366,8 @@ class Workspace(Studio,CollectionActions):
             self.request_map()
 
     def request_map(self):
+        if not self.map_toggle.isChecked():
+            return
         self.map_serial += 1
         w,s,e,n = map(float,self.map_widget.visible_bounds().split(','))
         action = 'search_places' if self.mode!='browse' and not self.loading else 'library_places'
@@ -817,10 +821,31 @@ class Workspace(Studio,CollectionActions):
         dialog.deleteLater()
 
     def toggle_map(self,visible):
+        self.map_delay.stop()
         self.map_panel.setVisible(visible)
         if visible:
             height=max(200,int(self.preferences.values.get('map_height',330)))
             self.canvas_splitter.setSizes([height,max(180,self.canvas_splitter.height()-height)])
+            self.map_follow.setChecked(not self.geo_bounds)
+            self.request_map()
+            if self.map_widget.ready:
+                self.queue_map()
+        elif self.map_follow.isChecked() and self.geo_bounds:
+            self.select_map_bounds('')
+
+    def queue_map(self):
+        if self.map_toggle.isChecked():
+            self.map_delay.start()
+
+    def map_settled(self):
+        if not self.map_toggle.isChecked():
+            return
+        bounds = self.map_widget.visible_bounds()
+        if self.map_follow.isChecked() and bounds != self.geo_bounds:
+            self.geo_bounds = bounds
+            self.map_serial += 1
+            self.search()
+        else:
             self.request_map()
 
     def remember_map_height(self,*_):
@@ -833,6 +858,8 @@ class Workspace(Studio,CollectionActions):
         self.map_retry.setVisible(status['state']=='error')
 
     def select_map_bounds(self,bounds):
+        self.map_delay.stop()
+        self.map_follow.setChecked(False)
         self.geo_bounds = bounds
         self.search()
 

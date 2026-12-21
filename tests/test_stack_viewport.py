@@ -115,10 +115,10 @@ def test_layout_roles_do_not_fetch_offscreen_records(qtbot):
     assert requests==[40000]
 
 
-@pytest.mark.parametrize('theme',['light','dark'])
-def test_stack_holds_identical_pixels_until_new_cells_are_ready(qtbot,stack_window,theme):
+@pytest.mark.parametrize('layout',[0,1])
+def test_stack_holds_identical_pixels_until_new_cells_are_ready(qtbot,stack_window,layout):
     w=stack_window
-    w.apply_theme(theme,save=False)
+    w.layout_combo.setCurrentIndex(layout)
     qtbot.wait(100)
     rect=w.gallery.visualRect(w.model.index(2))
     before=w.gallery.viewport().grab().toImage()

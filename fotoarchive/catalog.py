@@ -33,6 +33,13 @@ class Filters:
     max_bytes: int = 0
     collection_id: str = ""
 
+    def asset_source(self,db):
+        # Older read-only sessions may open before the worker creates this index.
+        if self.geo_bounds and not self.folder and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='assets_geo_view'").fetchone():
+            return 'assets INDEXED BY assets_geo_view'
+        return 'assets'
+
     def expression(self, literal=False):
         clauses = ["present = 1", "metadata_ready = 1"]
         params = []
@@ -542,8 +549,9 @@ class Catalog:
         if literal_query:
             where += " AND (instr(lower(filename),lower(?))>0 OR instr(lower(relative_path),lower(?))>0)"
             params += [literal_query, literal_query]
-        total = self.db.execute(f"SELECT count(*) FROM assets WHERE {where}", params).fetchone()[0]
-        rows = self.db.execute(f"SELECT * FROM assets WHERE {where} ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?", params + [limit, offset])
+        source = filters.asset_source(self.db)
+        total = self.db.execute(f"SELECT count(*) FROM {source} WHERE {where}", params).fetchone()[0]
+        rows = self.db.execute(f"SELECT * FROM {source} WHERE {where} ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?", params + [limit, offset])
         items = [dict(r) for r in rows]
         decorate(self,items)
         return items, total

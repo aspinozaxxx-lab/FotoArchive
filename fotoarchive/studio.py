@@ -1,19 +1,12 @@
 """Shared shell for the library, light table and culling workspace."""
 from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QEvent
 from PySide6.QtGui import (QColor, QPainter, QPalette, QRadialGradient, QShortcut,
-                           QKeySequence, QActionGroup, QPen)
+                           QKeySequence, QPen)
 from PySide6.QtWidgets import (QApplication, QButtonGroup, QCheckBox, QComboBox,
     QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPushButton, QSplitter, QWidget)
 from .icons import symbol_icon
 
-THEMES = [('Полярное сияние','polar'),('Орбита','orbit'),('Как в Windows','system'),
-          ('Светлое','light'),('Тёмное','dark')]
-PALETTES = {
-    'polar': ('#0e111c','#171c2c','#242a3e','#f4f6ff','#bac4dc','#32394e','#65e4db','#a18aff','#10272d'),
-    'orbit': ('#0b0e10','#181e20','#282f32','#f6faf8','#c0cfcb','#373f42','#cbfb72','#5ee8b7','#233318'),
-    'dark': ('#22262a','#292d31','#353c41','#edf1f3','#b7c4c7','#465156','#78d4c6','#78d4c6','#0c3028'),
-    'light': ('#f5f7fa','#ffffff','#e6ebf0','#1e2b38','#505e72','#d2dbe4','#0c726b','#125d84','#ffffff')
-}
+POLAR = ('#0e111c','#171c2c','#242a3e','#f4f6ff','#bac4dc','#32394e','#65e4db','#a18aff','#10272d')
 
 
 class StudioBackground(QWidget):
@@ -229,7 +222,11 @@ class Studio:
 
     def rail_page(self,index):
         self.navigation_tabs.setCurrentIndex(index)
+        if index==2:
+            self.map_toggle.setChecked(True)
         if index==0:
+            self.map_follow.setChecked(False)
+            self.map_toggle.setChecked(False)
             self.folder_find.clear()
             self.set_workspace_state(dict(face_ids=[],presentation=self.presentation_options() | dict(expanded=[])))
             self.selected_people = []
@@ -242,14 +239,6 @@ class Studio:
         self.focus_filter(self.date_slider)
 
     def studio_menu(self,menu):
-        themes = menu.addMenu('Оформление')
-        self.theme_group = QActionGroup(self)
-        for label,key in THEMES:
-            action = themes.addAction(label)
-            action.setCheckable(True)
-            action.setData(key)
-            self.theme_group.addAction(action)
-            action.triggered.connect(lambda checked=False,k=key:self.apply_theme(k))
         menu.addAction('Подборки…',self.show_collections)
         menu.addAction('Корзина…',self.show_trash)
         menu.addAction('Сбросить поиск',self.clear_query)
@@ -258,15 +247,9 @@ class Studio:
         menu.aboutToShow.connect(lambda:prev.setEnabled(self.back_button.isEnabled()))
         menu.aboutToShow.connect(lambda:nxt.setEnabled(self.forward_button.isEnabled()))
 
-    def apply_theme(self,theme,save=True):
+    def apply_theme(self):
         app = QApplication.instance()
-        if theme=='system':
-            key = 'dark' if app.styleHints().colorScheme()==Qt.ColorScheme.Dark else 'light'
-        else:
-            key = theme if theme in PALETTES else 'polar'
-        bg,panel,soft,ink,muted,edge,accent,secondary,on = PALETTES[key]
-        for action in self.theme_group.actions():
-            action.setChecked(action.data()==theme)
+        bg,panel,soft,ink,muted,edge,accent,secondary,on = POLAR
         palette = QPalette()
         for role,color in [(QPalette.Window,bg),(QPalette.WindowText,ink),(QPalette.Base,panel),
                            (QPalette.AlternateBase,soft),(QPalette.Text,ink),(QPalette.Button,soft),
@@ -274,13 +257,10 @@ class Studio:
                            (QPalette.PlaceholderText,muted),(QPalette.ToolTipBase,soft),(QPalette.ToolTipText,ink)]:
             palette.setColor(role,QColor(color))
         app.setPalette(palette)
-        colors = (accent,secondary) if key in ('polar','orbit') else None
-        self.centralWidget().colors = colors
+        self.centralWidget().colors = (accent,secondary)
         self.centralWidget().update()
         app.setStyleSheet(styles(bg,panel,soft,ink,muted,edge,accent,on))
-        self.map_widget.set_theme(key!='light')
-        if save:
-            self.save_preferences(theme=theme,studio_theme=theme)
+        self.map_widget.set_theme(True)
 
 
 def rgba(color,opacity):

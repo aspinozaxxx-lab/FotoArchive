@@ -19,7 +19,9 @@ from argon2.exceptions import VerificationError
 
 from fotoarchive.config import Settings
 from . import CONFIG
-from .library import Library, Files, save_selection
+from .library import Library, Files, save_selection, string
+from . import download, people
+from .maps import Maps
 
 PORT = 8743
 STATIC = Path(__file__).parent
@@ -33,7 +35,7 @@ HEADERS = {
     'Cross-Origin-Resource-Policy':'same-origin',
     'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
     'Content-Security-Policy':"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; "
-        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+        "worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
 }
 
 
@@ -124,10 +126,15 @@ def create_app(account,cfg):
     lan = ip_network(account['network'])
     hosts = {f'{host}:{PORT}' for host in ('localhost','127.0.0.1',account['host'])}
     public = {'/':'index.html','/app.js':'app.js','/studio.css':'studio.css','/iris.svg':'iris.svg'}
+    public.update({'/people.js':'people.js','/places.js':'places.js'})
     reader = Library(cfg)
     ranked = Library(cfg)
     tree = Library(cfg)
     files = Files(cfg)
+    maps = Maps(cfg)
+    cartography = ThreadPoolExecutor(5,thread_name_prefix='map')
+    exports = ThreadPoolExecutor(1,thread_name_prefix='zip')
+    transfers = asyncio.Semaphore(2)
     views = ThreadPoolExecutor(1,thread_name_prefix='browse')
     navigation = ThreadPoolExecutor(1,thread_name_prefix='navigation')
     search = ThreadPoolExecutor(1,thread_name_prefix='search')
@@ -154,6 +161,8 @@ def create_app(account,cfg):
             raise
         except (FileNotFoundError,PermissionError):
             raise web.HTTPNotFound()
+        except people.PersonChanged:
+            raise web.HTTPConflict()
         except (ValueError,OverflowError):
             raise web.HTTPBadRequest()
         except Exception as exc:
@@ -174,9 +183,19 @@ def create_app(account,cfg):
             return web.json_response(dict(user=sessions.user))
         if action=='page':
             data = await body(request)
-            if any(data.get(k) for k in ('q','similar','people')):
+            if any(data.get(k) for k in ('q','similar','people','examples')):
                 pool = search
             fn = partial((ranked if pool is search else reader).page,data)
+        elif action=='person':
+            pool = navigation
+            pid = string(await body(request),'id',64)
+            fn = lambda: people.person(tree.open(),pid)
+        elif action=='suggestions':
+            pool = search
+            fn = partial(ranked.suggestions,await body(request))
+        elif action=='save-person':
+            pool = navigation
+            fn = partial(people.save_person,cfg,await body(request))
         elif action=='navigation':
             if not warming:
                 warming.append(loop.run_in_executor(search,ranked.warm_search))
@@ -194,10 +213,43 @@ def create_app(account,cfg):
         result = await loop.run_in_executor(pool,fn)
         return web.json_response(result)
 
+    async def download_collection(request):
+        if transfers.locked():
+            raise web.HTTPTooManyRequests()
+        loop = asyncio.get_running_loop()
+        async with transfers:
+            cid,mode = request.match_info['cid'],request.match_info['mode']
+            title,assets = await loop.run_in_executor(exports,download.members,cfg,cid,mode)
+            response = web.StreamResponse(headers={'Content-Type':'application/zip',
+                    'Content-Disposition':"attachment; filename*=UTF-8''"+quote(title)})
+            await response.prepare(request)
+            stream = download.chunks(cfg,assets,mode)
+            try:
+                while part:=await loop.run_in_executor(exports,next,stream,None):
+                    await response.write(part)
+                await response.write_eof()
+            except (ConnectionResetError,BrokenPipeError):
+                pass
+            finally:
+                await loop.run_in_executor(exports,stream.close)
+            return response
+
+    async def map_resource(request):
+        name = request.match_info['name']
+        data,kind = await asyncio.get_running_loop().run_in_executor(cartography,maps.read,name)
+        return web.Response(body=data,content_type=kind)
+
+    async def portrait(request):
+        if request.path.startswith('/face-frame/'):
+            path = await asyncio.get_running_loop().run_in_executor(images,files.frame,request.match_info['face'])
+            return MediaResponse(path,headers={'Content-Type':'image/jpeg'})
+        path = await asyncio.get_running_loop().run_in_executor(media,files.portrait,request.match_info['face'])
+        return MediaResponse(path,headers={'Content-Type':'image/webp'})
+
     async def serve(request):
         args = request.match_info
         kind = args['kind']
-        pool = images if kind in ('preview','live') else media
+        pool = images if kind in ('preview','live','hover') else media
         asset_id,version = int(args['id']),int(args['version'])
         result = await asyncio.get_running_loop().run_in_executor(pool,files.get,kind,asset_id,version)
         if kind=='details':
@@ -206,7 +258,7 @@ def create_app(account,cfg):
         if kind=='original':
             extra = {'Content-Type':'application/octet-stream',
                      'Content-Disposition':"attachment; filename*=UTF-8''"+quote(result.name)}
-        elif kind in ('video','live'):
+        elif kind in ('video','live','hover'):
             extra = {'Content-Type':{'.mp4':'video/mp4','.m4v':'video/mp4','.mov':'video/mp4',
                      '.webm':'video/webm','.mkv':'video/x-matroska','.avi':'video/x-msvideo'}.get(
                      result.suffix.lower(),'application/octet-stream')}
@@ -224,7 +276,8 @@ def create_app(account,cfg):
         await loop.run_in_executor(views,reader.close)
         await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)
-        for pool in (views,media,images,search,navigation):
+        maps.close()
+        for pool in (views,media,images,search,navigation,cartography,exports):
             pool.shutdown(cancel_futures=True)
 
     app = web.Application(client_max_size=65536,middlewares=[gate])
@@ -235,8 +288,12 @@ def create_app(account,cfg):
     app.router.add_post('/api/login',sessions.login)
     app.router.add_post('/api/logout',sessions.logout)
     app.router.add_get('/api/{name:me|status|navigation}',api)
-    app.router.add_post('/api/{name:page|collect|counts}',api)
-    app.router.add_get(r'/media/{kind:thumb|preview|details|original|video|live}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
+    app.router.add_post('/api/{name:page|collect|counts|person|save-person|suggestions}',api)
+    app.router.add_get(r'/media/{kind:thumb|preview|details|original|video|live|hover}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
+    app.router.add_get(r'/portrait/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
+    app.router.add_get(r'/face-frame/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
+    app.router.add_get(r'/map/{name:.+}',map_resource)
+    app.router.add_get(r'/download/{cid:[a-f0-9]{32}}/{mode:original|jpeg}.zip',download_collection)
     return app
 
 

@@ -928,9 +928,15 @@ class MainWindow(Workspace, QMainWindow):
         map_legend.setWordWrap(True)
         map_layout.addWidget(map_legend)
         map_actions = QHBoxLayout()
-        for label,callback in [('Искать в этой области',lambda:self.select_map_bounds(self.map_widget.visible_bounds())),
+        self.map_follow = QCheckBox('В пределах карты')
+        self.map_follow.setToolTip('Обновлять каталог при перемещении и изменении масштаба карты')
+        self.map_follow.clicked.connect(lambda on:self.map_settled() if on else self.select_map_bounds(''))
+        map_actions.addWidget(self.map_follow)
+        for label,callback in [('Зафиксировать',lambda:self.select_map_bounds(self.map_widget.visible_bounds())),
                                ('Снять область',lambda:self.select_map_bounds('')),('К снимкам',self.map_widget.fit_points),('Весь мир',self.map_widget.reset)]:
             button = QPushButton(label)
+            if label == 'Зафиксировать':
+                button.setToolTip('Искать в этой области даже после перемещения карты')
             button.clicked.connect(callback)
             map_actions.addWidget(button)
         map_layout.addLayout(map_actions)
@@ -1202,6 +1208,7 @@ class MainWindow(Workspace, QMainWindow):
         self.unknown.setChecked(False)
         self.date_slider.setRange(self.date_slider.minimum, self.date_slider.maximum)
         self.place_query.clear()
+        self.map_follow.setChecked(False)
         self.geo_bounds = ''
         self.gps_check.setChecked(False)
         self.subfolders.setChecked(True)
@@ -1474,12 +1481,14 @@ class MainWindow(Workspace, QMainWindow):
 
     def view_photo(self, index):
         if index.isValid():
+            self.gallery.stop_hover()
             viewer = Viewer(self.model, index.row(), self.cfg, self, self.backend)
             viewer.personSelected.connect(self.find_person)
             viewer.exec()
             viewer.deleteLater()
 
     def open_video_moment(self, asset, moment=False):
+        self.gallery.stop_hover()
         from .video import asset_at_moment
         row = next((offset+i for offset,items in self.model.blocks.items()
                     for i,item in enumerate(items) if item['id']==asset['id']),None)

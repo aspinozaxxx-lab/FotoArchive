@@ -4,6 +4,8 @@ import json
 import secrets
 import ssl
 from contextlib import closing
+from io import BytesIO
+from zipfile import ZipFile
 
 import pytest
 
@@ -17,6 +19,107 @@ from webapp.library import Files, Library, save_selection
 from webapp.server import COOKIE, IDLE, MAX_AGE, Sessions, create_app, context
 from webapp.setup import configure
 from test_workspace_v07 import catalog
+
+
+def test_map_includes_manual_coordinates_combines_filters_and_releases(catalog):
+    with catalog.db:
+        catalog.db.execute('UPDATE assets SET latitude=55.5,longitude=37.5 WHERE id IN (1,2,7)')
+        catalog.db.execute('UPDATE assets SET user_latitude=42,user_longitude=23 WHERE id=2')
+        catalog.db.execute('UPDATE assets SET user_latitude=56.0,user_longitude=38.0 WHERE id=9')
+    with closing(Library(catalog.cfg)) as app:
+        area = dict(geo_bounds='37,55,38,56')
+        for stacks in [False,True]:
+            selection=app.page(dict(**area,stacks=stacks))
+            assert selection['files']==3 and sum(p['count'] for p in selection['points'])==3
+            assert app.counts(area)['media']=={'video':1,'photo':2}
+            videos=app.page(dict(**area,stacks=stacks,media_kind='video'))
+            assert videos['files']==1 and [a['id'] for a in videos['items']]==[7]
+            assert sum(p['count'] for p in videos['points'])==1
+            assert app.page(dict(**area,date_from='2004-01-01',stacks=stacks))['files']==1
+            assert app.page(dict(geo_bounds='-12,5,0,9',stacks=stacks))['files']==0
+            assert app.page(dict(stacks=stacks))['files']==10
+        for bad in ['na','-184,-4,40,56','75,56,40,57','-40,-60,1,nan','12,13,14']:
+            with pytest.raises(ValueError):
+                app.page(dict(geo_bounds=bad))
+
+
+def test_web_faces_suggestions_multi_example_review_and_save(catalog):
+    from PIL import Image
+    import numpy as np
+    from webapp.people import save_person,person,PersonChanged
+    from fotoarchive.search import SearchIndex
+    portrait=Image.new('RGB',(112,112),'gray')
+    ids=[]
+    for i,score in enumerate([1.,.4,.34,.36,.38,.42,.3,.28]):
+        v=np.zeros(128,np.float32)
+        v[0],v[1+i]=score,(1-score**2)**.5
+        aid=(i+1 if i<6 else i+2)
+        record=dict(box=[.15,.22,.59,.78],landmarks=[[.2,.2]]*5,confidence=.97,vector=v,portrait=portrait)
+        catalog.complete_faces(dict(asset_id=aid,file_version=1),[record])
+        ids.append(catalog.faces_for(aid)[0]['id'])
+    index = SearchIndex(catalog)
+    index.write_auxiliary(*index.auxiliary_rows([catalog.get(i) for i in range(1,11)]))
+    files=Files(catalog.cfg)
+    assert files.get('details',1,1)['faces']==[{'id':ids[0],'box':[.15,.22,.59,.78]}]
+    assert files.portrait(ids[1]).is_file()
+    with closing(Library(catalog.cfg)) as app:
+        suggestions=app.suggestions(dict(examples=ids[:1],excluded=[ids[1]],folder='2003'))
+        assert {f['inside_filter'] for f in suggestions['items']}=={False,True}
+        assert all('thumbnail' not in f and 'vector' not in f and f['id'] not in ids[:2] for f in suggestions['items'])
+        query=dict(examples=[ids[0],ids[2]],rejected=[ids[1]])
+        hits=app.page(query)['items']
+        assert {a['id'] for a in hits}=={1,3,5,6}
+        assert not catalog.db.execute('SELECT * FROM people').fetchone()
+        saved=save_person(catalog.cfg,dict(name='Ирина',**query))
+        assert person(catalog,saved['id'])==saved
+        assert [a['id'] for a in app.page(dict(people=[saved['id']]))['items']]==[a['id'] for a in hits]
+        change=dict(**query,id=saved['id'],previous=saved,name='Ира')
+        assert save_person(catalog.cfg,change)['name']=='Ира'
+        with pytest.raises(PersonChanged):
+            save_person(catalog.cfg,change)
+        for bad in [dict(examples=['unknown']),dict(examples=ids[:1],q='text'),dict(examples=ids*18)]:
+            with pytest.raises(ValueError):
+                app.page(bad)
+    with catalog.db:
+        catalog.db.execute('UPDATE assets SET present=0 WHERE id=1')
+    with pytest.raises(FileNotFoundError):
+        files.portrait(ids[0])
+
+
+def test_collection_zip_streams_duplicate_names_video_and_failures(catalog):
+    from PIL import Image
+    from webapp import download
+    root=catalog.cfg.root
+    before=[]
+    for aid,name in [(1,'А.png'),(2,'а.png'),(3,'А (2).png'),(7,'V.mp4')]:
+        path=root/str(aid)/name
+        path.parent.mkdir(parents=True)
+        if aid==7:
+            path.write_bytes(b'v'*(2*download.BLOCK+7))
+        else:
+            Image.new('RGB',(62,45),'red').save(path)
+        before.append((path,path.read_bytes()))
+        with catalog.db:
+            catalog.db.execute('UPDATE assets SET path=?,extension=?,size=?,mtime_ns=? WHERE id=?',
+             (str(path),path.suffix,path.stat().st_size,path.stat().st_mtime_ns,aid))
+    cid=save_selection(catalog.cfg,dict(name='На даче',items=[[i,1] for i in [1,2,3,4,7]]))['collection_id']
+    for mode in ('original','jpeg'):
+        name,items=download.members(catalog.cfg,cid,mode)
+        assert name=='На даче.zip'
+        chunks=list(download.chunks(catalog.cfg,items,mode))
+        assert len(chunks)>5
+        with ZipFile(BytesIO(b''.join(chunks))) as archive:
+            assert archive.testzip() is None
+            assert len(set(n.casefold() for n in archive.namelist()))==5
+            assert archive.read('V.mp4')==before[-1][1]
+            assert str(root).encode() not in archive.read('Ошибки экспорта.txt')
+            if mode=='jpeg':
+                assert Image.open(BytesIO(archive.read('А.jpg'))).size==(62,45)
+            else:
+                assert archive.read('А.png')==before[0][1]
+    assert all(p.read_bytes()==data for p,data in before)
+    with pytest.raises(FileNotFoundError):
+        download.members(catalog.cfg,'missing','original')
 
 
 def test_files_and_selection(catalog,tmp_path):
@@ -105,19 +208,31 @@ def test_https_auth_boundaries(catalog,tmp_path):
                 async def get(url,**headers):
                     return await c.get(url,ssl=tls,headers=headers)
                 auth = dict(user='user',password=pw)
-                assert (await get('/')).status==200
+                home=await get('/')
+                assert home.status==200
+                markup=await home.text()
+                assert 'id="theme"' not in markup and 'id="logout"' in markup
+                assert 'id="layout"' in markup and 'id="zoom"' in markup
                 assert (await get('/',Host='attacker.test')).status==403
                 for route in ['api/me','api/navigation','api/status','media/thumb/1/1','media/details/1/1',
-                              'media/preview/1/1','media/original/1/1','media/video/7/1']:
+                              'media/preview/1/1','media/original/1/1','media/video/7/1',
+                              'media/hover/7/1','portrait/1','face-frame/1','map/tiles/0/0/0.mvt',
+                              'download/'+'f'*32+'/original.zip']:
                     assert (await get('/'+route)).status==401
                 assert (await post('login',auth,'https://attacker.test')).status==403
                 assert (await post('counts',{})).status==401
+                assert (await post('save-person',{})).status==401
+                assert (await post('suggestions',{})).status==401
                 assert (await post('login',auth|dict(user='bogus'))).status==401
                 r = await post('login',auth)
                 assert r.status==200
                 token = r.cookies[COOKIE]
                 assert token['secure'] and token['httponly'] and token['samesite']=='Strict'
                 assert (await post('page',{'limit':10000})).status==400
+                assert (await post('save-person',{'name':'bad','examples':['missing']})).status==400
+                assert (await get('/portrait/unknown')).status==404
+                assert (await get('/map/maplibre-gl.js')).status==200
+                assert (await get('/media/hover/7/1')).status==404
                 assert (await post('page',{})).status==200
                 nav = await (await get('/api/navigation')).json()
                 assert nav['bounds']==['2003-05-01','2004-05-01']
@@ -132,6 +247,10 @@ def test_https_auth_boundaries(catalog,tmp_path):
                 assert videos['folders']==[['2003',1]] and videos['dates']==[]
                 assert (await post('counts',dict(date_from='2020-12-01',date_to='2020-01-01'))).status==400
                 assert (await post('collect',{'name':'one','items':[[1,1]]})).status==200
+                selected=await (await post('collect',{'name':'clip','items':[[7,1]]})).json()
+                zipfile=await get('/download/'+selected['collection_id']+'/original.zip')
+                assert zipfile.status==200 and zipfile.content_type=='application/zip'
+                assert ZipFile(BytesIO(await zipfile.read())).read('clip.mp4')==b'video-example'
                 r = await get('/media/video/7/1',Range='bytes=1-3')
                 assert r.status==206 and await r.read()==b'ide'
                 assert 'no-store' in r.headers['Cache-Control']

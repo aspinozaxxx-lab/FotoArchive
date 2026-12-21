@@ -39,6 +39,7 @@ class PhotoModel(QAbstractListModel):
         self.geometry = {}
         self.identities = {}
         self.hover_thumbnail = None
+        self.live_frame = None
         self.requested = set()
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(3)
@@ -60,6 +61,7 @@ class PhotoModel(QAbstractListModel):
         if layout_geometry is not None:
             self.geometry = dict(enumerate(layout_geometry))
         self.hover_thumbnail = None
+        self.live_frame = None
         self.pending.clear()
         self.count = min(total, max(offset + len(items), loaded_count))
         self.known_total, self.has_more = total, has_more
@@ -179,6 +181,8 @@ class PhotoModel(QAbstractListModel):
                 video += '\n'+search_coverage_text(asset)
             return asset.get('filename','') + '\n' + date + '\n' + asset.get('relative_path','') + stack + video
         if role == self.PixmapRole:
+            if self.live_frame and self.live_frame[0] == asset.get('live_id'):
+                return self.live_frame[1]
             key = str(asset.get("thumbnail") or "")
             if self.hover_thumbnail and self.hover_thumbnail[0] == asset['id']:
                 if self.hover_thumbnail[1] not in self.failed:

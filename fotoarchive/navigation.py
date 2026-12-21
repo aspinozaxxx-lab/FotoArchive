@@ -25,7 +25,7 @@ def navigation_counts(catalog, filters):
     if key not in cache:
         # Keep the common case on the covering assets_stack_input index.
         buckets = db.execute(f'''SELECT {kind_sql(catalog)},folder,substr(captured_at,1,10) day,count(*)
-            FROM assets WHERE {where} GROUP BY 1,folder,day''', params)
+            FROM {base.asset_source(db)} WHERE {where} GROUP BY 1,folder,day''', params)
         cache[key] = [tuple(row) for row in buckets]
         while len(cache)>3:
             cache.popitem(last=False)

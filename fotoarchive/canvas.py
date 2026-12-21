@@ -1,5 +1,5 @@
 """Photo-first cells: no permanent filenames or dates; bounded hover previews."""
-from PySide6.QtCore import QEvent, QRect, QRectF, QPoint, QSize, Qt, QTimer, Signal, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import QEvent, QRect, QRectF, QPoint, QSize, Qt, QTimer, QThreadPool, Signal, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 from .gallery import PhotoModel
@@ -234,6 +234,13 @@ class CanvasGallery(MosaicView,PhotoGallery):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.hover_asset = None
+        self.hover_row = -1
+        self.live_task = None
+        self.live_pool = QThreadPool(self)
+        self.live_pool.setMaxThreadCount(1)
+        self.live_clock = QTimer(self)
+        self.live_clock.setTimerType(Qt.PreciseTimer)
+        self.live_clock.timeout.connect(self.advance_live)
         self.frames = []
         self.frame_number = 0
         self.stack_motion = None
@@ -250,19 +257,19 @@ class CanvasGallery(MosaicView,PhotoGallery):
         self.verticalScrollBar().sliderPressed.connect(self.cancel_reflow)
         self.hover_delay = QTimer(self)
         self.hover_delay.setSingleShot(True)
-        self.hover_delay.timeout.connect(lambda: self.hoverVideo.emit(self.hover_asset) if self.hover_asset else None)
+        self.hover_delay.timeout.connect(self.start_hover)
         self.hover_clock = QTimer(self)
         self.hover_clock.setInterval(650)
         self.hover_clock.timeout.connect(self.advance_hover)
 
     def wheelEvent(self, event):
         self.stop_stack_transition()
+        self.stop_hover()
         if event.modifiers() & Qt.ControlModifier:
             self.zoomRequested.emit(16 if event.angleDelta().y()>0 else -16)
             event.accept()
             return
         self.cancel_reflow()
-        self.stop_hover()
         super().wheelEvent(event)
 
     def visible_cells(self, require_ready=False, snapshot=None):
@@ -314,12 +321,15 @@ class CanvasGallery(MosaicView,PhotoGallery):
             self.stack_motion = None
 
     def resizeEvent(self, event):
+        self.stop_hover()
         self.preserve_view_position()
         self.stop_stack_transition()
         super().resizeEvent(event)
         self.schedule_reflow()
 
     def event(self,event):
+        if event.type() in (QEvent.Hide,QEvent.WindowDeactivate) and hasattr(self,'hover_delay'):
+            self.stop_hover()
         changing = event.type() in (QEvent.ScreenChangeInternal,QEvent.DevicePixelRatioChange,
                                    QEvent.FontChange,QEvent.StyleChange)
         if changing and hasattr(self,'_reflow_timer'):
@@ -332,9 +342,12 @@ class CanvasGallery(MosaicView,PhotoGallery):
     def setModel(self,model):
         previous = self.model()
         if previous is not None:
+            self.stop_hover()
+            previous.modelAboutToBeReset.disconnect(self.stop_hover)
             previous.modelAboutToBeReset.disconnect(self.cancel_reflow)
         super().setModel(model)
         if model is not None:
+            model.modelAboutToBeReset.connect(self.stop_hover)
             model.modelAboutToBeReset.connect(self.cancel_reflow)
 
     def selectionChanged(self,selected,deselected):
@@ -399,6 +412,8 @@ class CanvasGallery(MosaicView,PhotoGallery):
         self._reflow_anchor = self._view_anchor = None
 
     def scrollContentsBy(self,dx,dy):
+        if (dx or dy) and getattr(self,'hover_asset',None):
+            self.stop_hover()
         super().scrollContentsBy(dx,dy)
         if hasattr(self,'_reflow_anchor') and not self._restoring_layout:
             self.remember_view_position()
@@ -420,23 +435,60 @@ class CanvasGallery(MosaicView,PhotoGallery):
         self.stop_stack_transition()
         super().mousePressEvent(event)
 
+    def start_hover(self):
+        asset = self.hover_asset
+        if not asset or not self.isVisible():
+            return
+        if asset.get('live_id') and asset.get('live_path'):
+            from .live_hover import LiveHover
+            rect = self.visualRect(self.model().index(self.hover_row))
+            self.live_task = LiveHover(asset['live_path'],max(rect.width(),rect.height()))
+            self.live_pool.start(self.live_task)
+            self.live_clock.start(16)
+        elif asset.get('media_kind') == 'video':
+            self.hoverVideo.emit(asset)
+
+    def advance_live(self):
+        task = self.live_task
+        if not task or task.finished.is_set():
+            self.stop_hover()
+        elif task.latest:
+            index = self.model().index(self.hover_row)
+            if (index.data(PhotoModel.AssetRole) or {}).get('live_id') != self.hover_asset['live_id']:
+                self.stop_hover()
+                return
+            self.model().live_frame = (self.hover_asset['live_id'],QPixmap.fromImage(task.latest.popleft()))
+            self.viewport().update(self.visualRect(index))
+
     def stop_hover(self):
+        if not self.hover_asset:
+            return
         self.hover_delay.stop()
         self.hover_clock.stop()
+        if self.live_task:
+            self.live_task.cancel.set()
+            self.live_clock.stop()
+            self.live_pool.clear()
+            self.live_task = None
         self.hover_asset = None
         if self.model():
+            self.model().live_frame = None
             self.model().hover_thumbnail = None
-        self.viewport().update()
+            self.viewport().update(self.visualRect(self.model().index(self.hover_row)))
+        self.hover_row = -1
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
+        if self._animation.isActive() or self.stack_motion and self.stack_motion.isVisible():
+            return
         index = self.indexAt(event.position().toPoint())
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         if (asset or {}).get('id') != (self.hover_asset or {}).get('id'):
             self.stop_hover()
-            if asset and asset.get('media_kind') == 'video':
+            if asset and (asset.get('live_id') or asset.get('media_kind') == 'video') and not event.buttons():
                 self.hover_asset = asset
-                self.hover_delay.start(450)
+                self.hover_row = index.row()
+                self.hover_delay.start(170 if asset.get('live_id') else 450)
 
     def leaveEvent(self, event):
         self.stop_hover()
@@ -449,7 +501,7 @@ class CanvasGallery(MosaicView,PhotoGallery):
         super().keyPressEvent(event)
 
     def set_storyboard(self, event):
-        if self.hover_asset and event['asset_id'] == self.hover_asset['id'] and event['version'] == self.hover_asset['version']:
+        if self.hover_asset and not self.hover_asset.get('live_id') and event['asset_id'] == self.hover_asset['id'] and event['version'] == self.hover_asset['version']:
             self.frames = event['frames']
             self.frame_number = 0
             if self.frames:
@@ -461,4 +513,4 @@ class CanvasGallery(MosaicView,PhotoGallery):
             frame = self.frames[self.frame_number % len(self.frames)]
             self.frame_number += 1
             self.model().hover_thumbnail = (self.hover_asset['id'],frame['thumbnail'])
-            self.viewport().update()
+            self.viewport().update(self.visualRect(self.model().index(self.hover_row)))

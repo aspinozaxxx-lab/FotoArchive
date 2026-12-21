@@ -35,9 +35,9 @@ def test_window_zoom_and_screen_changes_keep_visible_photo(qtbot,stack_window,mo
     assert abs(rect.y()-round(anchor['fraction']*rect.height()))<=1
 
 
-@pytest.mark.parametrize('theme',['light','dark'])
-def test_stack_overlay_stays_in_place_through_reset_and_first_frame(qtbot,stack_window,theme):
-    w=stack_window;w.apply_theme(theme,save=False)
+@pytest.mark.parametrize('layout',[0,1])
+def test_stack_overlay_stays_in_place_through_reset_and_first_frame(qtbot,stack_window,layout):
+    w=stack_window;w.layout_combo.setCurrentIndex(layout)
     deep_view(qtbot,w)
     row=w.gallery.indexAt(QPoint(12,12)).row()+5
     rect=w.gallery.visualRect(w.model.index(row))

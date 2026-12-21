@@ -20,10 +20,6 @@ class SearchSession:
         self.face_stream = None
         from .live_photos import searchable_pairs
         self.live_matches = searchable_pairs(catalog,filters) if mode!='browse' and vector is not None else {}
-        if mode == "face":
-            import numpy as np
-            from .face_search import FaceSearchStream
-            self.face_stream = FaceSearchStream(index, list(np.atleast_2d(vector)), filters, excluded_faces)
         self.ann = mode == "semantic" and vector is not None and bool(catalog.state("ann_rows", 0))
         self.exact_phase = False
         self.stream_offset = 0
@@ -61,6 +57,13 @@ class SearchSession:
             CREATE TEMP TABLE search_moments(unit_id TEXT PRIMARY KEY,asset_id INTEGER NOT NULL);
             CREATE INDEX search_moments_asset ON search_moments(asset_id);
         """)
+        if mode == "face":
+            import numpy as np
+            from .face_search import CombinedFaceStream, FaceSearchStream
+            refs = list(np.atleast_2d(vector))
+            self.face_stream = (CombinedFaceStream(catalog,index,refs,filters,excluded_faces)
+                                if len(refs)>1 and hasattr(index,'faces')
+                                else FaceSearchStream(index,refs,filters,excluded_faces))
         if mode == "browse":
             # Freeze membership and ordering on disk, not in Qt or Python.
             # New photos cannot move the boundary of an already viewed page.
@@ -71,7 +74,7 @@ class SearchSession:
                 order = SORTS.get(self.presentation_options.get('sort'), SORTS['newest'])
                 # Avoid walking the date index of the entire archive and
                 # fetching every asset just to discard unrelated folders.
-                source = 'assets INDEXED BY assets_folder' if filters.folder else 'assets'
+                source = 'assets INDEXED BY assets_folder' if filters.folder else filters.asset_source(catalog.db)
                 catalog.db.execute(f"""INSERT INTO active_search(asset_id,file_version,ordinal)
                     SELECT id,version,row_number() OVER (ORDER BY {order})-1
                     FROM {source} WHERE {where}""", params)

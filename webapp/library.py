@@ -49,7 +49,14 @@ def filters(data):
     for key in ('date_from','date_to'):
         if args[key] and date.fromisoformat(args[key]).year>=9999:
             raise ValueError(key)
-    return Filters(**args,unknown_date=data.get('unknown_date') is True,has_gps=data.get('has_gps') is True)
+    bounds = string(data,'geo_bounds',100)
+    if bounds:
+        coordinates = list(map(float,bounds.split(',')))
+        if len(coordinates)!=4 or not (-180<=coordinates[0]<coordinates[2]<=180 and
+                                        -90<=coordinates[1]<coordinates[3]<=90):
+            raise ValueError('map bounds')
+    return Filters(**args,unknown_date=data.get('unknown_date') is True,has_gps=data.get('has_gps') is True,
+                   geo_bounds=bounds)
 
 
 def project(row,keys):
@@ -77,6 +84,30 @@ class Files:
         self.cfg = cfg
         self.locks = [Lock() for _ in range(16)]
 
+    def portrait(self,face_id):
+        with closing(Catalog.open_reader(self.cfg)) as cat:
+            face = cat.face_info(face_id)
+            if not face:
+                raise FileNotFoundError
+            lookup(cat,face['asset_id'],face['file_version'])
+            return safe_file(face['thumbnail'],self.cfg.data_dir/'faces',{'.webp'})
+
+    def frame(self,face_id):
+        from fotoarchive.media import PreviewCache
+        with closing(Catalog.open_reader(self.cfg)) as cat:
+            face = cat.face_info(face_id)
+            if not face or not face.get('unit_id'):
+                raise FileNotFoundError
+            row = lookup(cat,face['asset_id'],face['file_version'])
+        path = safe_file(row['path'],self.cfg.root,VIDEO_FORMATS)
+        stat = path.stat()
+        if (stat.st_size,stat.st_mtime_ns)!=(row['size'],row['mtime_ns']):
+            raise FileNotFoundError
+        root = self.cfg.data_dir/'previews'
+        with self.locks[row['id']%len(self.locks)]:
+            preview = PreviewCache(root,self.cfg.preview_budget).get(row|dict(timestamp_ms=face['timestamp_ms']))
+        return safe_file(preview,root,{'.jpg'})
+
     def get(self,kind,asset_id,version):
         with closing(Catalog.open_reader(self.cfg)) as cat:
             row = lookup(cat,asset_id,version)
@@ -84,8 +115,12 @@ class Files:
                 from fotoarchive.live_photos import decorate
                 item = cat.media_units.asset_at(row)
                 decorate(cat,[item])
-                return project(item,DETAIL)
-            if kind=='live' or (kind=='preview' and row['extension'] in VIDEO_FORMATS):
+                result = project(item,DETAIL)
+                unit = item.get('unit_id')
+                if row['media_kind']=='photo' or unit:
+                    result['faces'] = [project(f,('id','box')) for f in cat.faces_for(asset_id,unit)]
+                return result
+            if kind in ('live','hover') or (kind=='preview' and row['extension'] in VIDEO_FORMATS):
                 if row['extension']!='.mov' or not cat.db.execute(
                         'SELECT 1 FROM live_items WHERE motion_id=?',(asset_id,)).fetchone():
                     raise FileNotFoundError
@@ -99,11 +134,11 @@ class Files:
             raise FileNotFoundError
         if kind=='original' or (kind=='video' and path.suffix.lower() in VIDEO_FORMATS):
             return path
-        if kind=='live' and path.suffix.lower()=='.mov':
+        if kind in ('live','hover') and path.suffix.lower()=='.mov':
             from .live_preview import preview
             with self.locks[asset_id%len(self.locks)]:
                 root = self.cfg.data_dir/'previews'/'live'
-                return safe_file(preview(path,row,root),root,{'.mp4'})
+                return safe_file(preview(path,row,root,small=kind=='hover'),root,{'.mp4'})
         if kind!='preview':
             raise FileNotFoundError
         from fotoarchive.media import PreviewCache
@@ -123,7 +158,7 @@ def save_selection(cfg,data):
         if not isinstance(pair,list) or len(pair)!=2:
             raise ValueError('selection')
         ids.append(tuple(map(number,pair)))
-    # The only writable connection. No scanner, schema upgrades or file operations.
+    # A short edit transaction. No scanner, schema upgrades or file operations.
     uri = (cfg.data_dir/'catalog.sqlite3').resolve().as_uri()+'?mode=rw'
     with closing(sqlite3.connect(uri,uri=True,timeout=2)) as db:
         db.row_factory = sqlite3.Row
@@ -192,20 +227,32 @@ class Library:
         return self.facets[2] | self.counts({}) | dict(people=people,collections=collections_store.summary(db)['collections'],
                                      status=self.status())
 
-    def ranked(self,flt,query,similar,people,mode,offset):
-        cat = self.open()
-        key = (cat.state('browse_revision'),repr(flt),query,similar,tuple(people),mode)
-        if offset and key in self.searches:
-            self.searches.move_to_end(key)
-            return self.searches[key]
+    def search_index(self):
         from fotoarchive.search import SearchIndex
         if self.index is None:
-            self.index = SearchIndex.open_reader(cat)
+            self.index = SearchIndex.open_reader(self.open())
         else:
             for table in (self.index.table,self.index.contexts,self.index.faces,self.index.scenes):
                 table.checkout_latest()
+        return self.index
+
+    def suggestions(self,data):
+        from .people import suggestions
+        return suggestions(self.search_index(),filters(data),data)
+
+    def ranked(self,flt,query,similar,people,mode,offset,examples=(),rejected=()):
+        cat = self.open()
+        key = (cat.state('browse_revision'),cat.state('video_people_revision'),repr(flt),query,similar,
+               tuple(people),mode,tuple(examples),tuple(rejected))
+        if offset and key in self.searches:
+            self.searches.move_to_end(key)
+            return self.searches[key]
+        self.search_index()
         groups = []
-        if people:
+        if examples:
+            from fotoarchive.face_search import resolve_examples
+            _,vector = resolve_examples(cat,list(examples))
+        elif people:
             import numpy as np
             from fotoarchive.video_people import person_vectors
             for pid in people:
@@ -225,8 +272,8 @@ class Library:
             vector = self.encoder.text(query)
         reader = Catalog.open_reader(self.cfg)
         try:
-            session = SearchSession(reader,self.index,1,flt,query,vector,[],mode='face' if people else 'semantic',
-                exclude_id=similar or None,face_groups=groups,people_mode=mode)
+            session = SearchSession(reader,self.index,1,flt,query,vector,[],mode='face' if people or examples else 'semantic',
+                exclude_id=similar or None,face_groups=groups,people_mode=mode,excluded_faces=rejected)
         except Exception:
             reader.close()
             raise
@@ -244,11 +291,13 @@ class Library:
         limit = number(data.get('limit',72),1,160)
         q = string(data,'q',360)
         people = strings(data,'people',8)
+        examples = strings(data,'examples',128)
+        rejected = strings(data,'rejected',1024)
         similar = number(data.get('similar',0),0)
-        if sum(map(bool,[q,similar,people]))>1:
+        if sum(map(bool,[q,similar,people,examples]))>1 or (rejected and not examples):
             raise ValueError('search mode')
-        if q or similar or people:
-            sess = self.ranked(flt,q,similar,people,'any' if data.get('any') else 'all',offset)
+        if q or similar or people or examples:
+            sess = self.ranked(flt,q,similar,people,'any' if data.get('any') else 'all',offset,examples,rejected)
         else:
             sort = string(data,'sort',16) or 'newest'
             if sort not in SORTS:
@@ -258,6 +307,15 @@ class Library:
             cmd = dict(id=1,filters=vars(flt),presentation=opts)
             _,sess,_ = self.views.select(cmd,lambda:False)
         p = sess.page(offset=offset,limit=limit,expand=True)
-        return dict(items=[project(a,CARD) for a in p['items']],total=p['page_total'],
+        result = dict(items=[project(a,CARD) for a in p['items']],total=p['page_total'],
                     files=sess.total if sess.mode=='browse' else p['page_total'],
                     more=bool(p['has_more']),offset=offset)
+        if flt.geo_bounds and not offset:
+            from fotoarchive.library import Library as DesktopLibrary
+            west,south,east,north = map(float,flt.geo_bounds.split(','))
+            step = max(east-west,north-south)/36
+            places = DesktopLibrary(sess.catalog).places(flt,step=step,labels=False,
+                        asset_sql='SELECT asset_id FROM active_search' if sess.mode!='browse' else '')
+            result['points'] = [project(point,('latitude','longitude','count','manual_count','metadata_count'))
+                                for point in places['points']]
+        return result

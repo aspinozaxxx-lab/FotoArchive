@@ -7,6 +7,7 @@ const stamp = date => date ? date.slice(0,10).split('-').reverse().join('.') : '
 const clock = ms => Math.floor(ms/60000)+':'+String(Math.floor(ms/1000)%60).padStart(2,'0');
 const media = (a,kind) => '/media/'+kind+'/'+a.id+'/'+a.version;
 const icons = {
+  face:'M3 9V4H8M16 4H21V9M21 15V20H16M8 20H3V15M9 10V11M15 10V11M9 14Q12 17 15 14',
   panel:'M3 4H21V20H3ZM15 4V20',books:'M4 5V20M8 5V20M12 5V20M16 5L21 20',
   grid:'M3 3H13V13H3ZM16 3H21V8H16ZM16 11H21V21H16ZM3 16H13V21H3Z',
   pick:'M10 3H21V21H10ZM6 5V19M2 7V17',search:'M16 16L21 21M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10',
@@ -42,11 +43,7 @@ all('dialog').forEach(d=>d.addEventListener('click',e=>{
   if(e.target===d&&(e.clientX<box.left||e.clientX>box.right||e.clientY<box.top||e.clientY>box.bottom))d.close();
 }));
 const prefs=localStorage;
-function applyTheme(v){
-  document.documentElement.dataset.theme=v;$('theme').value=v;prefs.setItem('theme',v);
-}
-applyTheme(prefs.getItem('theme')==='orbit'?'orbit':'polar');
-$('theme').onchange=e=>{applyTheme(e.target.value);drawHistogram()};
+prefs.removeItem('theme');
 let logged=false,noticeTimer;
 function notify(msg){
   $('notice').textContent=msg;$('notice').hidden=false;clearTimeout(noticeTimer);
@@ -90,7 +87,7 @@ function closeRail(){if(narrow())shell.classList.add('collapsed')}
 $('nav').onclick=()=>{shell.classList.toggle('collapsed');if(narrow())toggleDetails(false)};
 $('scroller').onclick=()=>closeRail();
 function resetSearch(){
-  for(const k of ['q','people','similar','any'])delete state[k];
+  for(const k of ['q','people','similar','any','examples','rejected'])delete state[k];
   $('query').value='';
 }
 function setScope(k,v){
@@ -101,6 +98,7 @@ function setScope(k,v){
   closeRail();reload();
 }
 $('archive').onclick=()=>{
+  closeMap(false);
   Object.keys(state).filter(k=>!['stacks','sort'].includes(k)).forEach(k=>delete state[k]);
   state.media_kind='';form.elements.date_to.setCustomValidity('');form.reset();$('findFolder').value='';
   setScope();
@@ -126,7 +124,6 @@ form.elements.unknown_date.onchange=()=>{
     form.elements.date_from.value='';form.elements.date_to.value='';
   }
 };
-$('places').onclick=()=>{$('filter').click();$('location').focus()};
 form.onsubmit=e=>{
   e.preventDefault();
   const {date_from:lo,date_to:hi}=form.elements;
@@ -144,7 +141,9 @@ $('persons').onclick=()=>{
   $('names').replaceChildren();$('any').checked=!!state.any;
   for(const p of nav.people||[]){
     const label=el('label',p.name,'inline'),check=el('input');check.type='checkbox';check.value=p.id;
-    check.checked=!!state.people?.includes(p.id);label.prepend(check);$('names').append(label);
+    check.checked=!!state.people?.includes(p.id);label.prepend(check);
+    const row=el('div','','row');
+    row.append(label,button('Уточнить',()=>editPerson(p.id),'face'));$('names').append(row);
   }
   if(!nav.people?.length)$('names').textContent='Именованных персон пока нет';
   $('people').showModal();
@@ -279,7 +278,7 @@ new ResizeObserver(drawHistogram).observe($('histogram'));
 
 function countOptions(){
   const data={};
-  for(const k of ['folder','collection_id','date_from','date_to','unknown_date','media_kind','extension','camera','place','has_gps'])
+  for(const k of ['folder','collection_id','date_from','date_to','unknown_date','media_kind','extension','camera','place','has_gps','geo_bounds'])
     if(state[k])data[k]=state[k];
   return data;
 }
@@ -353,8 +352,19 @@ function renderCollections(){
   for(const a of nav.collections||[]){
     const b=button('',()=>setScope('collection_id',a.id),'stack');
     b.append(el('span',a.name),el('small',fmt(a.total)));b.classList.toggle('on',a.id===state.collection_id);
-    $('collections').append(b);$('albums').add(new Option(a.name,a.id));
+    const line=el('div','','row'),download=button('',()=>exportCollection(a),'download');
+    download.disabled=!a.total;download.title='Скачать подборку «'+a.name+'»';
+    download.setAttribute('aria-label',download.title);line.append(b,download);
+    $('collections').append(line);$('albums').add(new Option(a.name,a.id));
   }
+}
+function exportCollection(record){
+  $('exportName').textContent=record.name+' · '+fmt(record.total);
+  for(const [id,kind] of [['zipOriginal','original'],['zipJpeg','jpeg']]){
+    $(id).href='/download/'+encodeURIComponent(record.id)+'/'+kind+'.zip';
+    $(id).onclick=()=>{$('exportBox').close();notify('Скачивание ZIP можно отслеживать в загрузках браузера')};
+  }
+  $('exportBox').showModal();
 }
 async function navigate(){
   nav=await request('/api/navigation');
@@ -383,22 +393,28 @@ $('stats').onclick=async()=>{
   }catch{$('numbers').textContent='Нет данных'}
 };
 function tags(){
-  const ranked=!!(state.q||state.similar||state.people);
-  $('title').textContent=state.q?'Результаты поиска':state.similar?'Похожие кадры':state.people?'Люди':
+  const ranked=!!(state.q||state.similar||state.people||state.examples);
+  $('title').textContent=state.q?'Результаты поиска':state.similar?'Похожие кадры':state.people||state.examples?'Люди':
     (nav.collections||[]).find(x=>x.id===state.collection_id)?.name||state.folder?.split('/').pop()||'Весь архив';
   $('sort').disabled=ranked;$('order').hidden=ranked;
   $('stacks').disabled=ranked;$('stacks').classList.toggle('on',state.stacks&&!ranked);
-  $('archive').classList.toggle('on',!ranked&&!state.folder&&!state.collection_id);
-  $('persons').classList.toggle('on',!!state.people);
+  $('archive').classList.toggle('on',!ranked&&!state.folder&&!state.collection_id&&!state.geo_bounds);
+  $('persons').classList.toggle('on',!!(state.people||state.examples));
   for(const n of all('[data-type]'))n.classList.toggle('on',n.dataset.type===state.media_kind);
   $('tags').replaceChildren();
+  renderFaceTags();
+  if(state.collection_id){
+    const collection=nav.collections?.find(c=>c.id===state.collection_id);
+    if(collection?.total)$('tags').append(button('Скачать подборку',()=>exportCollection(collection),'download'));
+  }
   for(const [k,v] of Object.entries(state)){
-    if(!v||['media_kind','sort','stacks','any'].includes(k))continue;
+    if(!v||['media_kind','sort','stacks','any','people','examples','rejected'].includes(k))continue;
     const text=({similar:'Похожие кадры',has_gps:'С координатами',unknown_date:'Без даты',
       date_from:'С '+v,date_to:'По '+v,collection_id:'В подборке',
-      people:(nav.people||[]).filter(p=>state.people?.includes(p.id)).map(p=>p.name).join(', ')||'Люди'})[k]||v;
+      geo_bounds:'Область карты'})[k]||v;
     $('tags').append(button(text+'  ×',()=>{
-      if(['q','similar','people'].includes(k))resetSearch();else delete state[k];
+      if(k==='geo_bounds'){$('mapFollow').checked=false;$('mapFollow').onchange();return}
+      if(['q','similar'].includes(k))resetSearch();else delete state[k];
       reload();
     }));
   }
@@ -439,6 +455,31 @@ function measure(){
   }
 }
 function topOf(i){return (Math.floor(i/period.length)*4+period[i%period.length].y)*step}
+let hovering=null;
+function stopHover(cell){
+  if(!hovering||cell&&hovering.cell!==cell)return;
+  const {timer,video}=hovering;hovering=null;
+  clearTimeout(timer);
+  if(video){
+    video.onplaying=video.onerror=null;video.pause();video.removeAttribute('src');video.load();video.remove();
+  }
+}
+function hoverPhoto(cell,a){
+  stopHover();
+  const entry=hovering={cell};
+  entry.timer=setTimeout(()=>{
+    if(entry!==hovering||!cell.isConnected||!cell.matches(':hover')||document.hidden||document.querySelector('dialog[open]'))return;
+    const clip=entry.video=el('video','','tileMotion');
+    clip.defaultMuted=clip.muted=clip.loop=clip.playsInline=true;
+    clip.onplaying=()=>clip.classList.add('playing');
+    clip.onerror=()=>stopHover(cell);
+    cell.firstChild.after(clip);
+    clip.src='/media/hover/'+a.live_id+'/'+a.live_version;
+    clip.play().catch(()=>{if(entry===hovering)stopHover()});
+  },170);
+}
+document.addEventListener('visibilitychange',()=>stopHover());
+window.addEventListener('blur',()=>stopHover());
 function makeTile(a,i,old){
   const cell=el('div','','tile');cell.setAttribute('role','button');cell.tabIndex=0;cell.dataset.id=a.id;
   cell.title=a.filename+' · '+stamp(a.captured_at);cell.setAttribute('aria-label',cell.title);
@@ -454,6 +495,8 @@ function makeTile(a,i,old){
     const mark=el('span','LIVE','badge live');
     mark.title='Live Photo';mark.prepend(el('i'));cell.append(mark);
     cell.title+=' · Live Photo';cell.setAttribute('aria-label',cell.title);
+    cell.onpointerenter=e=>{if(e.pointerType==='mouse')hoverPhoto(cell,a)};
+    cell.onpointerleave=()=>stopHover(cell);
   }else if(a.media_kind==='video'){
     const clip=el('span',clock(a.duration_ms||0),'badge movie');clip.prepend(icon('movie'));cell.append(clip);
   }
@@ -478,7 +521,7 @@ function paint(force=false){
   for(const [i,tile] of painted){
     if(i<first||i>=last||force){
       if(force)reuse.set(tile.dataset.id,tile);
-      tile.remove();painted.delete(i);
+      stopHover(tile);tile.remove();painted.delete(i);
     }
   }
   for(let i=first;i<last;i++){
@@ -499,7 +542,7 @@ function paint(force=false){
   if(rows.length&&sc.scrollTop+sc.clientHeight+step*4>=edge&&!busy&&(rows.length<total||more))fetchPage();
 }
 function schedule(){if(!queued){queued=true;requestAnimationFrame(()=>{queued=false;paint()})}}
-sc.onscroll=schedule;
+sc.onscroll=()=>{stopHover();schedule()};
 new ResizeObserver(measure).observe(sc);
 sc.onwheel=e=>{
   if(e.ctrlKey){e.preventDefault();$('zoom').value=Number($('zoom').value)-Math.sign(e.deltaY)*12;$('zoom').oninput()}
@@ -526,6 +569,7 @@ async function fetchPage(anchor=null){
   try{
     const p=await request('/api/page',{...state,expanded:[...expanded],offset:anchor?anchor.start:rows.length});
     if(gen!==epoch)return;
+    if(p.points)mapPoints(p.points);
     if(anchor)rows.length=anchor.start;
     rows.push(...p.items);total=p.total;more=p.more;
     const files=p.files??total;
@@ -540,6 +584,7 @@ async function fetchPage(anchor=null){
         if(state.folder){
           progress.append(button('Показать всё в этой папке',()=>{
             const folder=state.folder;
+            closeMap(false);
             Object.keys(state).filter(k=>!['stacks','sort'].includes(k)).forEach(k=>delete state[k]);
             state.media_kind='';state.folder=folder;resetSearch();reload();
           }));
@@ -586,6 +631,7 @@ async function fetchPage(anchor=null){
   }
 }
 function reload(anchor=null){
+  stopHover();
   anchorLoading=!!anchor;
   epoch++;busy=false;focus=-1;selected.clear();total=0;more=false;metaId++;
   if(anchor){
@@ -620,7 +666,7 @@ async function updateInfo(){
     const item=await request(media(a,'details'));if(id!==metaId)return;
     const img=el('img');img.src=media(a,'thumb');img.alt=a.filename;
     const download=el('a','Скачать оригинал');download.href=media(a,'original');download.download='';
-    box.replaceChildren(img,el('strong',item.filename));
+    box.replaceChildren(detailFaces(img,item),el('strong',item.filename));
     for(const text of [stamp(item.captured_at),item.folder,item.camera,item.user_place||item.geo_text,
             item.width+' × '+item.height+' · '+(item.size/1048576).toFixed(1)+' МБ',item.description]){
       if(text)box.append(el('p',text));
@@ -651,6 +697,8 @@ $('save').onsubmit=async e=>{
 };
 const viewer=$('viewer'),stage=$('stage'),film=$('film');
 function stopPlayback(){
+  const image=stage.querySelector('img');
+  if(image)boxObserver.unobserve(image);
   const clip=stage.querySelector('video');
   if(clip){
     clip.onerror=null;clip.pause();clip.removeAttribute('src');clip.load();
@@ -664,6 +712,7 @@ function showMedia(a,moving){
   $('liveToggle').setAttribute('aria-pressed',String(playing));
   const node=el(playing||video?'video':'img');
   stage.append(node);
+  viewerFaces(a,node,playing,video);
   if(playing){
     node.poster=media(a,'thumb');
     node.autoplay=true;node.loop=true;node.defaultMuted=true;node.muted=true;node.playsInline=true;
@@ -686,7 +735,7 @@ function showMedia(a,moving){
     node.controls=true;node.playsInline=true;node.poster=media(a,'thumb');node.preload='metadata';
     node.onloadedmetadata=()=>{if(a.timestamp_ms&&state.q)node.currentTime=a.timestamp_ms/1000};
   }else{
-    node.alt=a.filename;node.onclick=()=>node.classList.toggle('big');
+    node.alt=a.filename;node.onclick=()=>{node.classList.toggle('big');positionBoxes(node)};
   }
   node.onerror=()=>{if(node.isConnected)stage.replaceChildren(el('p',video?
     'Браузер не поддерживает это видео. Скачайте оригинал для просмотра.':'Не удалось открыть снимок.'))};
@@ -695,6 +744,7 @@ function showMedia(a,moving){
 $('liveToggle').onclick=()=>showMedia(rows[focus],$('liveToggle').getAttribute('aria-pressed')!=='true');
 function openViewer(i){
   if(!rows[i])return;
+  stopHover();
   closeRail();choose(i);
   if(!viewer.open)viewer.showModal();
   const a=rows[i];
@@ -744,4 +794,4 @@ function unlock(){
   logged=true;$('gate').hidden=true;shell.hidden=false;closeRail();
   measure();reload();navigate().catch(()=>notify('Не удалось загрузить список папок'));
 }
-request('/api/me').then(unlock).catch(lock);
+document.addEventListener('DOMContentLoaded',()=>request('/api/me').then(unlock).catch(lock));

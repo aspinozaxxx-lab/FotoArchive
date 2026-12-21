@@ -160,6 +160,11 @@ def test_upgrade_reads_only_likely_pairs_and_web_preview(catalog):
         assert movie.streams.video[0].name=='h264' and not movie.streams.audio
         assert sum(1 for _ in movie.decode(video=0))==18
     assert files.get('live',7,1)==target and digest()==original
+    small = files.get('hover',7,1)
+    assert small!=target
+    with av.open(str(small)) as movie:
+        assert max(movie.streams.video[0].width,movie.streams.video[0].height)<=480
+        assert not movie.streams.audio and sum(1 for _ in movie.decode(video=0))==18
     with catalog.db:
         catalog.db.execute('UPDATE assets SET present=0 WHERE id=7')
     with pytest.raises(FileNotFoundError):

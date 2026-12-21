@@ -18,6 +18,10 @@ def initialize_library(db):
             db.execute(f'ALTER TABLE assets ADD COLUMN {name} {definition}')
     db.executescript('''
       CREATE INDEX IF NOT EXISTS assets_stack_input ON assets(present,metadata_ready,media_kind,folder,camera,captured_at,id);
+      CREATE INDEX IF NOT EXISTS assets_geo_view ON assets(coalesce(user_latitude,latitude),
+        coalesce(user_longitude,longitude),folder,captured_at,media_kind,version)
+        WHERE present=1 AND metadata_ready=1 AND coalesce(user_latitude,latitude) IS NOT NULL
+          AND coalesce(user_longitude,longitude) IS NOT NULL;
       CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY,name TEXT NOT NULL,
         examples TEXT NOT NULL,rejected TEXT NOT NULL,cover TEXT);
       CREATE TABLE IF NOT EXISTS person_templates(person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
@@ -111,8 +115,9 @@ class Library:
     def navigation(self, filters):
         return navigation_counts(self.catalog,filters) | dict(people=self.people())
 
-    def places(self, filters, viewport='', step=5, asset_sql=''):
+    def places(self, filters, viewport='', step=5, asset_sql='', labels=True):
         from .live_photos import display_sql
+        source = filters.asset_source(self.db)
         where, params = display_sql(self.catalog,filters)
         if asset_sql:
             where += ' AND id IN ('+asset_sql+')'
@@ -128,14 +133,16 @@ class Library:
         points = [dict(row) for row in self.db.execute(f'''SELECT avg({lat}) latitude,avg({lon}) longitude,
             count(*) count,sum(user_latitude IS NOT NULL) manual_count,
             sum(user_latitude IS NULL) metadata_count,min(id) asset_id,CAST(({lat}+90)/{step} AS INTEGER)*{step}-90 south,
-            CAST(({lon}+180)/{step} AS INTEGER)*{step}-180 west FROM assets
+            CAST(({lon}+180)/{step} AS INTEGER)*{step}-180 west FROM {source}
             WHERE {where} AND {lat} IS NOT NULL AND {lon} IS NOT NULL
             GROUP BY CAST(({lat}+90)/{step} AS INTEGER),CAST(({lon}+180)/{step} AS INTEGER) LIMIT 4096''', params)]
         for point in points:
             point.update(north=min(90,point['south']+step),east=min(180,point['west']+step))
+        if not labels:
+            return dict(points=points,places=[])
         labels = [dict(row) for row in self.db.execute(f'''SELECT
             CASE WHEN user_place<>'' THEN user_place ELSE geo_text END place,count(*) count
-            FROM assets WHERE {labels_where} AND (geo_text<>'' OR user_place<>'') GROUP BY place ORDER BY count DESC LIMIT 500''', labels_params)]
+            FROM {source} WHERE {labels_where} AND (geo_text<>'' OR user_place<>'') GROUP BY place ORDER BY count DESC LIMIT 500''', labels_params)]
         return dict(points=points, places=labels)
 
     def storyboard(self, asset_id, version):

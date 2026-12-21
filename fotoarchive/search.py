@@ -234,7 +234,8 @@ class SearchIndex:
             sql, params = display_sql(self.catalog,filters)
             # Exact catalogue membership is applied BEFORE nearest neighbours.
             # No vector migration or re-embedding is needed for a map rectangle.
-            ids = ','.join(str(row[0]) for row in self.catalog.db.execute('SELECT id FROM assets WHERE '+sql, params))
+            source = filters.asset_source(self.catalog.db)
+            ids = ','.join(str(row[0]) for row in self.catalog.db.execute('SELECT id FROM '+source+' WHERE '+sql, params))
             where += ' AND asset_id IN (' + (ids or '-1') + ')'
         elif live:
             omit = [str(m) for m,p in live.items() if p or filters.media_kind=='video']

@@ -8,7 +8,7 @@ import time
 BUDGET = 512*1024**2
 
 
-def encode(source,target):
+def encode(source,target,side=1440):
     import av
     from fotoarchive.video import _stream
     with av.open(str(source),options={'protocol_whitelist':'file,crypto,data'}) as incoming:
@@ -26,7 +26,7 @@ def encode(source,target):
                     raise ValueError('frame limit')
                 if not video:
                     rotate = int(frame.rotation or float(stream.metadata.get('rotate',0)))%360
-                    scale = min(1,1440/max(frame.width,frame.height))
+                    scale = min(1,side/max(frame.width,frame.height))
                     w,h = (max(2,round(dim*scale/2)*2) for dim in (frame.width,frame.height))
                     video = out.add_stream('libx264', rate=rate)
                     video.pix_fmt = 'yuv420p'
@@ -52,9 +52,10 @@ def encode(source,target):
             out.mux(video.encode())
 
 
-def preview(path,row,root):
+def preview(path,row,root,small=False):
     root.mkdir(exist_ok=True,parents=True)
-    target = root/f"{row['id']}_{row['version']}_{row['mtime_ns']}.mp4"
+    stem = f"{row['id']}_{row['version']}_{row['mtime_ns']}"
+    target = root/(stem+('_tile.mp4' if small else '.mp4'))
     if target.is_file():
         try:
             os.utime(target,None)
@@ -64,7 +65,7 @@ def preview(path,row,root):
     with tempfile.NamedTemporaryFile(dir=root,suffix='.part',delete=False) as handle:
         temp = Path(handle.name)
     try:
-        encode(path,temp)
+        encode(path,temp,480 if small else 1440)
         st = path.stat()
         if (st.st_size,st.st_mtime_ns)!=(row['size'],row['mtime_ns']):
             raise FileNotFoundError
