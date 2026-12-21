@@ -56,6 +56,9 @@ class UploadBody(io.BytesIO):
 
 
 def prepare(asset, cfg):
+    if 'video_start_ms' in asset:
+        from .video_content import decode_segment
+        return pack(decode_segment(asset).encode())
     path = Path(asset['path'])
     before = path.stat()
     if (before.st_size,before.st_mtime_ns)!=(asset['size'],asset['mtime_ns']):
@@ -84,6 +87,8 @@ class Transport:
     def __init__(self, cfg, alive, emit):
         self.cfg, self.alive, self.emit = cfg, alive, emit
         self.active = False
+        self.search_only = False
+        self.search_keys = set()
         self.closed = threading.Event()
         self.connected = threading.Event()
         self.queue = queue.Queue(maxsize=UPLOAD_AHEAD)
@@ -188,7 +193,8 @@ class Transport:
                             self.closed.wait(.5)
                         if self.closed.is_set() or not self.active or not self.cfg.remote_enabled or not self.alive():
                             continue
-                        self.stats = self.request(http,'POST','/lease',json=dict(session=self.session_id,active=True)).json()
+                        self.stats = self.request(http,'POST','/lease',json=dict(session=self.session_id,active=True,
+                            search_only=self.search_only)).json()
                         self.connected.set()
                 except Exception as exc:
                     self.close_tunnel()
@@ -212,7 +218,8 @@ class Transport:
         return self.active and self.cfg.remote_enabled and self.alive() and self.connected.is_set()
 
     def cache_blocked(self):
-        return self.stats.get('cache_pending_bytes',0) >= self.stats.get('cache_limit',20*1024**3)*.9
+        # Leave space for a photo batch even with a large video reserve.
+        return self.stats.get('cache_pending_bytes',0) >= self.stats.get('cache_limit',20*1024**3)*(.96 if self.search_only else .72)
 
     def transfer_status(self):
         with self.activity_lock:
@@ -245,7 +252,8 @@ class Transport:
             with self.activity_lock:self.preparing[serial] = asset.get('filename',Path(asset.get('path','')).name)
             try:
                 blob = prepare(asset,self.cfg)
-                context = {}
+                context = (dict(model=asset['video_model'], people=asset.get('video_people', []))
+                           if 'video' in stages else {})
                 if 'location' in stages:
                     from .location import Places,extract_location
                     places = Places(self.cfg)
@@ -306,6 +314,8 @@ class Transport:
                             with self.pending_lock:
                                 if generation==self.generation:
                                     self.pending[serial] = job_key(key,stages,context)
+                                    if set(stages)=={'embedding'}:
+                                        self.search_keys.add(self.pending[serial])
                         except Exception as exc:
                             self.deliver(generation,(serial,None,str(exc)[:300]))
                         finally:
@@ -330,9 +340,7 @@ class Transport:
                     http = http or self.http()
                     with self.pending_lock:
                         receipts = dict(list(self.receipts.items())[:128])
-                        # Server takes FIFO jobs. Older outstanding inputs are
-                        # sufficient, without polling thousands of future jobs.
-                        keys = list(dict.fromkeys(self.pending.values()))[:128]
+                        keys = list(dict.fromkeys([*self.search_keys,*self.pending.values()]))[:128]
                         generation = self.generation
                     if receipts:
                         self.request(http,'POST','/receipts',json=dict(session=self.session_id,receipts=receipts))
@@ -348,6 +356,8 @@ class Transport:
                                 serials = [s for s,k in self.pending.items() if k==item['key']] if generation==self.generation else []
                                 for serial in serials:
                                     self.pending.pop(serial)
+                                if serials:
+                                    self.search_keys.discard(item['key'])
                             for serial in serials:
                                 self.results.put((serial,result,''))
                         for key in response.get('missing',[]):
@@ -355,6 +365,8 @@ class Transport:
                                 serials = [s for s,k in self.pending.items() if k==key] if generation==self.generation else []
                                 for serial in serials:
                                     self.pending.pop(serial)
+                                if serials:
+                                    self.search_keys.discard(key)
                             for serial in serials:
                                 self.results.put((serial,None,'Вход вытеснен из серверного кэша; будет отправлен снова'))
                 except Exception:
@@ -381,6 +393,7 @@ class Transport:
         with self.pending_lock:
             self.generation += 1
             self.pending.clear()
+            self.search_keys.clear()
             self.receipts.clear()
         for channel in (self.queue,self.prepared):
             while True:

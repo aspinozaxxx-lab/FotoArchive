@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0e111c">
+<title>FotoArchive</title>
+<link rel="icon" href="/iris.svg">
+<link rel="stylesheet" href="/studio.css">
+<script defer src="/app.js"></script>
+<script defer src="/people.js"></script>
+<script defer src="/places.js"></script>
+</head>
+<body>
+<form id="gate" hidden>
+  <div class="brand"><img src="/iris.svg" alt=""> FotoArchive</div>
+  <h1>Вход в фототеку</h1>
+  <label>Имя пользователя<input id="user" autocomplete="username" required maxlength="100"></label>
+  <label>Пароль<input id="password" type="password" autocomplete="current-password" maxlength="512" required></label>
+  <button class="primary">Войти</button>
+  <div role="alert" id="authError"></div>
+</form>
+<main id="shell" hidden>
+  <header>
+    <button id="nav" data-icon="panel" title="Папки и подборки"></button>
+    <div class="brand"><img src="/iris.svg" alt=""> <span>FotoArchive</span></div>
+    <div id="modes" class="seg">
+      <button data-mode="library" data-icon="books" class="on">Библиотека</button>
+      <button data-mode="table" data-icon="grid">Световой стол</button>
+      <button data-mode="pick" data-icon="pick">Отбор</button>
+    </div>
+    <form id="search"><button data-icon="search" title="Найти"></button>
+      <input id="query" type="search" placeholder="Поиск по архиву" maxlength="360" aria-label="Поиск по архиву">
+      <kbd>Ctrl K</kbd></form>
+    <button id="filter" data-icon="sliders" title="Фильтры"></button>
+    <button id="info" data-icon="panel" title="Сведения"></button>
+    <button id="menu" data-icon="more" title="Меню и выход"></button>
+  </header>
+  <aside id="rail">
+    <button id="archive" class="on" data-icon="books">Весь архив</button>
+    <button id="persons" data-icon="people">Люди</button>
+    <button id="places" data-icon="place">Места</button>
+    <h3 id="folderTitle">Папки <span id="folderTotal"></span></h3>
+    <input id="findFolder" type="search" placeholder="Найти папку" aria-label="Найти папку">
+    <div id="folders"></div>
+    <section id="period" aria-label="Период съёмки">
+      <div class="row"><h3>Дата съёмки</h3><button id="allDates" type="button">Все даты</button></div>
+      <div id="interval" title="Перетащите границы или весь интервал. Shift и стрелки сдвигают выделение.">
+        <canvas id="histogram" aria-hidden="true"></canvas>
+        <div id="track"><div id="band"></div>
+          <div class="knob" id="startDay" role="slider" aria-label="Начало периода" tabindex="0"></div>
+          <div class="knob" id="endDay" role="slider" aria-label="Конец периода" tabindex="0"></div>
+        </div>
+      </div>
+      <div class="row" id="dates"><input id="fromDay" type="date" aria-label="Снято с"><input id="toDay" type="date" aria-label="Снято по"></div>
+      <label class="inline"><input id="noDate" type="checkbox">Без даты съёмки</label>
+    </section>
+    <h3>Подборки</h3>
+    <div id="collections"></div>
+    <button id="add" data-icon="plus">В подборку</button>
+    <button id="stats" data-icon="process">Обработка</button>
+  </aside>
+  <section id="workspace">
+    <div class="actions">
+      <div id="heading"><h1 id="title">Весь архив</h1><div id="count" aria-live="polite"></div></div>
+      <div class="seg" id="types"><button data-type="" class="on">Все</button><button data-type="photo">Фото</button><button data-type="video">Видео</button></div>
+      <label id="order" data-icon="sort" title="Сортировка"><select id="sort" aria-label="Сортировка"><option value="newest">Сначала новые</option><option value="oldest">Сначала старые</option><option value="name">По имени</option><option value="added">По добавлению</option></select></label>
+      <button id="mapToggle" data-icon="place" title="Показать или скрыть карту" aria-pressed="false"></button>
+    </div>
+    <div id="tags"></div>
+    <section id="mapArea" aria-label="Поиск по карте" hidden>
+      <div id="mapCanvas"></div>
+      <div id="mapTools">
+        <label class="inline"><input id="mapFollow" type="checkbox" checked>В пределах карты</label>
+        <button id="mapHome">Подмосковье</button><button id="mapWorld">Весь мир</button>
+        <button id="mapPlace" data-icon="search" title="Поиск по названию места"></button>
+        <span id="mapHint" role="status"></span>
+        <button id="mapClose" data-icon="x" title="Закрыть карту"></button>
+      </div>
+      <div id="mapHandle" role="separator" aria-label="Высота карты" tabindex="0" aria-orientation="horizontal"></div>
+    </section>
+    <div id="scroller" tabindex="0" aria-label="Снимки и видео"><div id="grid"></div><div id="progress" role="status"></div></div>
+    <footer><span id="position"></span><button id="collect" data-icon="plus">В подборку</button>
+      <button id="stacks" data-icon="stack" class="on">Стопки</button>
+      <button id="layout" data-icon="grid" title="Сетка или мозаика"></button>
+      <input id="zoom" type="range" min="105" max="330" value="185" aria-label="Размер миниатюр">
+    </footer>
+  </section>
+  <aside id="details" hidden><div class="row"><h2>Сведения</h2><button id="closeInfo" data-icon="x" title="Скрыть сведения"></button></div><div id="metadata"></div></aside>
+</main>
+<dialog id="settings"><div class="row"><h2>Фотоархив</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <button id="logout" data-icon="logout">Выйти</button>
+</dialog>
+<dialog id="filters"><form id="filterForm">
+  <div class="row"><h2>Фильтры</h2><button type="button" data-close data-icon="x" title="Закрыть"></button></div>
+  <div class="row"><label>Снято с<input type="date" name="date_from"></label><label>по<input type="date" name="date_to"></label></div>
+  <label class="inline"><input type="checkbox" name="unknown_date">Дата неизвестна</label>
+  <label>Камера<select name="camera"><option value="">Любая</option></select></label>
+  <label>Формат<select name="extension"><option value="">Любой</option></select></label>
+  <label>Место<input id="location" name="place" type="search" placeholder="Город или область"></label>
+  <label class="inline"><input type="checkbox" name="has_gps">Только с координатами</label>
+  <div class="row"><button id="resetFilters" type="button">Сбросить</button><button class="primary">Применить</button></div>
+</form></dialog>
+<dialog id="people"><div class="row"><h2>Люди</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <p>Для нового поиска откройте фотографию и нажмите на лицо.</p>
+  <div id="names"></div><label class="inline"><input type="checkbox" id="any">Хотя бы один из выбранных</label>
+  <button id="usePeople" class="primary">Показать снимки и видео</button>
+</dialog>
+<dialog id="review">
+  <div class="row"><h2 id="reviewTitle">Уточнить фильтр</h2><button data-close data-icon="x" title="Отмена"></button></div>
+  <div class="row"><strong id="exampleCount"></strong><button id="restoreFaces"></button><button id="undoFace">Отменить шаг</button></div>
+  <div id="examples"></div>
+  <div class="row"><span id="reviewStatus" aria-live="polite"></span><button id="moreFaces">Предложить ещё</button></div>
+  <div id="suggestions"></div>
+  <div id="reviewBottom">
+    <input id="personName" placeholder="Имя для сохранения" aria-label="Имя человека" maxlength="120">
+    <button id="savePerson">Сохранить человека</button>
+    <button id="applyFace" class="primary">Применить фильтр</button>
+  </div>
+  <p id="reviewError" role="alert"></p>
+</dialog>
+<dialog id="faceChoice">
+  <div class="row"><h2>Выбрано лицо</h2><button data-close data-icon="x" title="Отмена"></button></div>
+  <div id="choiceList"></div>
+</dialog>
+<dialog id="facePhoto"><button data-close data-icon="x" title="Закрыть"></button><div id="contextPhoto"></div></dialog>
+<dialog id="exportBox">
+  <div class="row"><h2>Скачать подборку</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <strong id="exportName"></strong>
+  <p>В ZIP войдёт вся подборка с учётом свёрнутых стопок. Фильтры каталога не влияют на состав архива.</p>
+  <a id="zipOriginal" data-icon="download" class="primary" download>Оригиналы</a>
+  <a id="zipJpeg" data-icon="download" download>Фото в JPEG и исходные видео</a>
+  <p>Если файл недоступен, он будет указан в отчёте внутри ZIP.</p>
+</dialog>
+<dialog id="basket"><form id="save">
+  <div class="row"><h2>В подборку</h2><button type="button" data-close data-icon="x" title="Закрыть"></button></div>
+  <label>Подборка<select id="albums"></select></label>
+  <label id="newLabel">Название<input id="albumName" maxlength="120"></label>
+  <p id="saveResult" role="alert"></p>
+  <button class="primary">Сохранить</button>
+</form></dialog>
+<dialog id="processing"><div class="row"><h2>Обработка</h2><button data-close data-icon="x" title="Закрыть"></button></div><div id="numbers"></div></dialog>
+<dialog id="viewer">
+  <div class="row"><strong id="caption"></strong>
+    <button id="liveToggle" hidden aria-pressed="false" title="Включить движение или показать неподвижный снимок">◉ LIVE</button>
+    <button id="faceToggle" data-icon="face" aria-pressed="true" title="Рамки лиц"></button>
+    <button id="like" data-icon="search" title="Найти похожие"></button>
+    <button id="pick" data-icon="plus" title="В подборку"></button>
+    <a id="download" data-icon="download" title="Скачать оригинал" download></a>
+    <button id="full" data-icon="full" title="Развернуть"></button>
+    <button data-close data-icon="x" title="Закрыть"></button>
+  </div>
+  <div id="stage"></div>
+  <div id="film"></div>
+</dialog>
+<div id="notice" role="alert" hidden></div>
+</body>
+</html>

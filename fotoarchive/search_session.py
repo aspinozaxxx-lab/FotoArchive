@@ -18,10 +18,8 @@ class SearchSession:
         self.presentation = None
         self.presentation_options = presentation or {}
         self.face_stream = None
-        if mode == "face":
-            import numpy as np
-            from .face_search import FaceSearchStream
-            self.face_stream = FaceSearchStream(index, list(np.atleast_2d(vector)), filters, excluded_faces)
+        from .live_photos import searchable_pairs
+        self.live_matches = searchable_pairs(catalog,filters) if mode!='browse' and vector is not None else {}
         self.ann = mode == "semantic" and vector is not None and bool(catalog.state("ann_rows", 0))
         self.exact_phase = False
         self.stream_offset = 0
@@ -59,16 +57,27 @@ class SearchSession:
             CREATE TEMP TABLE search_moments(unit_id TEXT PRIMARY KEY,asset_id INTEGER NOT NULL);
             CREATE INDEX search_moments_asset ON search_moments(asset_id);
         """)
+        if mode == "face":
+            import numpy as np
+            from .face_search import CombinedFaceStream, FaceSearchStream
+            refs = list(np.atleast_2d(vector))
+            self.face_stream = (CombinedFaceStream(catalog,index,refs,filters,excluded_faces)
+                                if len(refs)>1 and hasattr(index,'faces')
+                                else FaceSearchStream(index,refs,filters,excluded_faces))
         if mode == "browse":
             # Freeze membership and ordering on disk, not in Qt or Python.
             # New photos cannot move the boundary of an already viewed page.
-            where, params = filters.expression()
+            from .live_photos import display_sql
+            where, params = display_sql(catalog,filters)
             with catalog.db:
                 from .presentation import SORTS
                 order = SORTS.get(self.presentation_options.get('sort'), SORTS['newest'])
+                # Avoid walking the date index of the entire archive and
+                # fetching every asset just to discard unrelated folders.
+                source = 'assets INDEXED BY assets_folder' if filters.folder else filters.asset_source(catalog.db)
                 catalog.db.execute(f"""INSERT INTO active_search(asset_id,file_version,ordinal)
                     SELECT id,version,row_number() OVER (ORDER BY {order})-1
-                    FROM assets WHERE {where}""", params)
+                    FROM {source} WHERE {where}""", params)
             self.total = catalog.db.execute("SELECT count(*) FROM active_search").fetchone()[0]
             self.metadata_count = catalog.db.execute(
                 "SELECT count(*) FROM assets WHERE present=1 AND metadata_ready=1").fetchone()[0]
@@ -99,12 +108,13 @@ class SearchSession:
             for hit in hits:
                 # The global score order makes the first hit for a photograph its best
                 # match, including when multiple examples or multiple faces match it.
-                asset = self.catalog.db.execute("SELECT id,version FROM assets WHERE id=? AND present=1", (hit["asset_id"],)).fetchone()
+                asset = self.catalog.db.execute("SELECT id,version,media_kind FROM assets WHERE id=? AND present=1", (hit["asset_id"],)).fetchone()
                 if asset and asset["version"] == hit["version"]:
                     face = self.catalog.face_info(hit['unit_id']) or {}
                     if self.face_groups:
                         from .face_search import matches_people
-                        if not matches_people(self.catalog, asset['id'], face.get('unit_id'), self.face_groups, self.people_mode=='all'):
+                        unit = None if asset['media_kind'] == 'video' else face.get('unit_id')
+                        if not matches_people(self.catalog, asset['id'], unit, self.face_groups, self.people_mode=='all'):
                             continue
                     items.append(dict(asset) | {"face_score": hit["face_score"], "face_match_id": hit["unit_id"], 'unit_id': face.get('unit_id')})
             self.exhausted = not more
@@ -128,6 +138,9 @@ class SearchSession:
                 self.exhausted = False
         with self.catalog.db:
             for asset in items:
+                if asset['id'] in self.live_matches:
+                    photo,version = self.live_matches[asset['id']]
+                    asset = dict(id=photo,version=version,face_score=asset.get('face_score'))
                 if asset["id"] == self.exclude_id:
                     continue
                 self.catalog.db.execute("INSERT OR IGNORE INTO active_search VALUES(?,?,?,NULL,NULL,?,?,?)",
@@ -146,22 +159,28 @@ class SearchSession:
         # Their real aspect ratios must be known before Qt lays them out, or
         # loading a distant page silently leaves guessed cell widths behind.
         count = max(result['loaded_count'], (result['row']//self.PAGE_SIZE+1)*self.PAGE_SIZE)
-        result['layout_geometry'] = self.layout_geometry(count)
+        result['layout_geometry'], result['layout_ids'] = self.layout_geometry(count, identities=True)
         return result
 
-    def layout_geometry(self, count, verdict=''):
+    def layout_geometry(self, count, verdict='', identities=False):
         if self.presentation:
             self.presentation.build(verdict)
             kind = self.presentation.media_kind
             where,params = ('WHERE d.media_kind=?',[kind]) if kind else ('',[])
-            rows = self.catalog.db.execute('SELECT d.width,d.height FROM display_rows d '
+            rows = self.catalog.db.execute('SELECT d.width,d.height,d.asset_id,s.file_version FROM display_rows d '
+                'CROSS JOIN active_search s ON s.asset_id=d.asset_id '
                 +where+' ORDER BY d.position LIMIT ?',params+[count])
         else:
             where,params = ('s.verdict IS NULL',[]) if verdict=='pending' else ('s.verdict=?',[verdict]) if verdict else ('1',[])
-            rows = self.catalog.db.execute('''SELECT a.width,a.height FROM active_search s
+            rows = self.catalog.db.execute('''SELECT a.width,a.height,s.asset_id,s.file_version FROM active_search s
                 CROSS JOIN assets a ON a.id=s.asset_id WHERE a.present=1 AND s.file_version=a.version
                 AND '''+where+' ORDER BY s.ordinal LIMIT ?',params+[count])
-        # Dimensions only, no paths, captions, images or full catalogue records.
+        if identities:
+            geometry, ids = [], []
+            for w,h,key,version in rows:
+                geometry.append((w or 4,h or 3))
+                ids.append((key,version))
+            return geometry, ids
         return [(row[0] or 4,row[1] or 3) for row in rows]
 
     def _restore_flat_position(self, anchor):
@@ -182,7 +201,10 @@ class SearchSession:
                 WHERE s.verdict IS NULL AND s.file_version=a.version AND a.present=1
                 ORDER BY s.ordinal LIMIT ?""", (limit,)).fetchall()
             if rows or self.exhausted:
-                return [self.catalog.media_units.asset_at(dict(row), row['unit_id']) for row in rows]
+                from .live_photos import decorate
+                items = [self.catalog.media_units.asset_at(dict(row), row['unit_id']) for row in rows]
+                decorate(self.catalog,items)
+                return items
             self.load_more()
 
     def mark(self, asset, result):
@@ -206,6 +228,7 @@ class SearchSession:
         return not self.exhausted or self.catalog.db.execute("SELECT 1 FROM active_search WHERE verdict IS NULL LIMIT 1").fetchone() is not None
 
     def page(self, offset=None, verdict=None, limit=200, expand=False):
+        from .live_photos import decorate
         if self.presentation:
             if offset is not None:
                 self.view_offset = max(0, offset)
@@ -214,6 +237,7 @@ class SearchSession:
             result = self.presentation.page(self.view_offset, self.view_verdict, limit, expand)
         else:
             result = self.raw_page(offset, verdict, limit, expand)
+        decorate(self.catalog,result['items'])
         for asset in result['items']:
             if asset.get('media_kind') == 'video' and self.mode != 'browse':
                 asset['matched_moments'] = [dict(row) for row in self.catalog.db.execute('''SELECT u.id unit_id,u.timestamp_ms,d.thumbnail

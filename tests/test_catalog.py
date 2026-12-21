@@ -156,6 +156,36 @@ def test_preview_cache_recovers_an_evicted_entry(cfg,monkeypatch):
     assert removed
     cat.close()
 
+def test_recover_model_and_preview_errors_without_retrying_sources(cfg):
+    cat = Catalog(cfg)
+    try:
+        asset = prepare(cat, make_image(cfg))
+        errors = {
+            'embedding': f"PermissionError: [WinError 5] access: {str(cfg.data_dir/'previews'/'1.jpg')!r}",
+            'location': "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xdd",
+            'faces': "UnicodeDecodeError: 'utf-8' codec can't decode byte 0xcd",
+            'caption': f"PermissionError: [WinError 5] access: {str(cfg.root/'1.jpg')!r}",
+        }
+        for stage, message in errors.items():
+            cat.finish_job(dict(asset_id=asset, file_version=1, stage=stage), 0, message)
+        cat.recover()
+        assert dict(cat.db.execute("SELECT stage,status FROM jobs")) == dict(
+            metadata='done', embedding='pending', faces='pending', location='pending', caption='error')
+    finally:
+        cat.close()
+
+
+def test_preview_timestamp_is_optional(cfg,monkeypatch):
+    import os
+    cache=PreviewCache(cfg.data_dir/'previews',budget=20*1024**3)
+    asset=dict(id=1,version=1,path=str(make_image(cfg)))
+    path=cache.get(asset)
+    def deny(*args,**kwargs):
+        raise PermissionError()
+    monkeypatch.setattr(os,'utime',deny)
+    assert cache.get(asset)==path and path.is_file()
+
+
 def test_only_one_catalog_worker(cfg):
     engine = Engine(cfg)
     try:

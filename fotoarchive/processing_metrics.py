@@ -2,7 +2,7 @@
 from collections import Counter, deque
 import time
 
-STAGES = ('embedding', 'faces', 'caption', 'location')
+STAGES = ('embedding', 'faces', 'caption', 'location', 'video')
 
 
 class ProcessingMetrics:
@@ -19,11 +19,15 @@ class ProcessingMetrics:
         if error:
             self.errors[source] += 1
             return
-        self.completed[source][stage] += 1
         second = int(self.clock())
         if not self.recent or self.recent[-1][0] != second:
             self.recent.append((second, Counter()))
-        self.recent[-1][1][source, stage] += 1
+        # One committed AV segment contains all three outputs. Count it once
+        # per stage, independent of how many frames or people it contains.
+        stages = ('video', 'embedding', 'faces', 'caption') if stage == 'video' else (stage,)
+        for saved in stages:
+            self.completed[source][saved] += 1
+            self.recent[-1][1][source, saved] += 1
 
     def snapshot(self):
         cutoff = int(self.clock()) - 60

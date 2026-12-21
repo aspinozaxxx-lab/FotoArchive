@@ -125,7 +125,7 @@ class SourceInventory:
         self.background = background and self.phase == 'ready' and self.saved.get('selection') == key
         self.phase, self.error, self.counting_key = ('ready' if self.background else 'counting'), None, key
         self.counter = InventoryCounter(self.cfg)
-        self.emit({'type': 'source_inventory', 'inventory': self.status()})
+        self.emit({'type': 'source_inventory', 'inventory': self.status(counts={})})
 
     def collect(self):
         if self.counter is None or self.counter.thread.is_alive():
@@ -154,24 +154,37 @@ class SourceInventory:
             self.phase, self.error = ('ready' if self.background else 'error'), str(exc)
         finally:
             counter.close()
-        self.emit({'type': 'source_inventory', 'inventory': self.status()})
+        self.emit({'type': 'source_inventory', 'inventory': self.status(counts={})})
         return True
 
-    def status(self):
-        counts = {}
-        if self.phase == 'ready':
-            row = self.catalog.db.execute('''SELECT
+    @staticmethod
+    def counts(db, cfg=None):
+        from .video_archive import pipeline_version
+        from .config import Settings
+        row = db.execute('''SELECT
                 count(a.id) registered,
                 sum(a.metadata_ready=1) metadata,
+                sum(a.metadata_ready=1 AND a.captured_at IS NULL) unknown_dates,
                 sum(a.metadata_ready=1 OR j.status='error') scanned,
                 sum(a.metadata_ready=0 AND j.status='error') unreadable,
-                sum(a.embed_version=?) embeddings, sum(a.caption_version=?) captions,
+                sum(a.embed_version=?) embeddings,
+                sum(a.caption_version=? OR (a.media_kind='video' AND a.caption_version=?)) captions,
+                sum(a.media_kind='video' AND a.metadata_ready=1 AND a.embed_version IS NOT ?) video_search_remaining,
+                sum(a.media_kind='video' AND a.metadata_ready=1 AND a.face_version IS NOT ?) video_faces_remaining,
                 sum(a.face_version=?) faces, sum(a.geo_version=?) locations
-                FROM source_inventory i
-                LEFT JOIN assets a ON a.path_key=i.path_key AND a.present=1
-                LEFT JOIN jobs j ON j.asset_id=a.id AND j.stage='metadata' AND j.file_version=a.version''',
-                (EMBED_VERSION, CAPTION_VERSION, FACE_VERSION, GEO_VERSION)).fetchone()
-            counts = {key: value or 0 for key, value in dict(row).items()}
+                FROM assets a NOT INDEXED
+                CROSS JOIN source_inventory i ON a.path_key=i.path_key
+                LEFT JOIN jobs j ON a.metadata_ready=0 AND j.asset_id=a.id AND j.stage='metadata' AND j.file_version=a.version
+                WHERE a.present=1''',
+                (EMBED_VERSION, CAPTION_VERSION, pipeline_version(cfg or Settings()),
+                 EMBED_VERSION, FACE_VERSION, FACE_VERSION, GEO_VERSION)).fetchone()
+        return {key: value or 0 for key, value in dict(row).items()}
+
+    def status(self, counts=None):
+        if self.phase != 'ready':
+            counts = {}
+        elif counts is None:
+            counts = self.counts(self.catalog.db, self.cfg)
         return {'phase': self.phase, 'checking': self.counter is not None,
                 'total': self.saved.get('total') if self.phase == 'ready' else None,
                 'last_total': self.saved.get('total'), 'counts': counts, 'error': self.error,

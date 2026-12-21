@@ -72,6 +72,8 @@ class Backend(QObject):
         self.reader = BrowseReader(cfg, self.event.emit)
         from .library import LibraryReader
         self.library = LibraryReader(cfg, self.event.emit)
+        from .duplicates import DuplicateReader
+        self.duplicates = DuplicateReader(cfg,self.event.emit)
         self.browse_id = None
         self.process = context.Process(target=worker_main, args=(str(cfg.data_dir), self.commands, self.events, self.shutdown, self.interactive_state, self.remote_lifetime), daemon=False)
         self.process.start()
@@ -93,7 +95,7 @@ class Backend(QObject):
             self.remote_lifetime[2] = int(bool(message['enabled']))
         if action in ('pause','stop'):
             self.remote_lifetime[1] = 0
-        elif action in ('resume','scan','check_updates','add_folder','add_folders','retry'):
+        elif action in ('resume','scan','check_updates','add_folder','add_folders','retry','video_model','rebuild_videos'):
             self.remote_lifetime[1] = 1
         elif action in ('remote_enabled','local_enabled') and message.get('enabled'):
             self.remote_lifetime[1] = 1
@@ -116,7 +118,7 @@ class Backend(QObject):
         try:
             self.commands.put_nowait(message)
         except queue.Full:
-            self.event.emit({"type": "error", "message": "Очередь занята. Дождитесь текущей операции."})
+            self.event.emit({"type": "trash_error" if action=='trash' else "error", "message": "Очередь занята. Дождитесь текущей операции."})
 
     def poll(self):
         self.remote_lifetime[0] = time.monotonic()
@@ -126,6 +128,8 @@ class Backend(QObject):
                 if event['type'] == 'ready':
                     self.reader.enable()
                     self.library.enable()
+                if event['type'] in ('ready','index_done','scan_done','trash_done','rotation_changed'):
+                    self.duplicates.request()
                 self.event.emit(event)
             except queue.Empty:
                 break
@@ -137,6 +141,7 @@ class Backend(QObject):
         self.remote_lifetime[1] = 0
         self.timer.stop()
         self.reader.close()
+        self.duplicates.close()
         self.library.close()
         self.shutdown.set()
         # The window closes immediately; the owner process finishes its current file and exits safely.
@@ -241,6 +246,15 @@ class Viewer(QDialog):
         self.label = ElideLabel()
         self.label.setTextFormat(Qt.PlainText)
         top.addWidget(self.label, 1)
+        self.live_toggle = QPushButton('◉  LIVE')
+        self.live_toggle.setCheckable(True)
+        self.live_toggle.setToolTip('Включить движение или показать неподвижный снимок')
+        self.live_toggle.clicked.connect(lambda active:self.load(asset=self.asset,still_frame=not active))
+        top.addWidget(self.live_toggle)
+        if self.box_owner and hasattr(self.box_owner,'show_add_menu'):
+            self.add_button = QPushButton(symbol_icon('add_collection'),'В подборку')
+            self.add_button.clicked.connect(lambda:self.box_owner.show_add_menu(self.add_button,self.asset) if self.asset else None)
+            top.addWidget(self.add_button)
         from .telegram_share import ShareButton
         self.share_button=ShareButton(cfg,lambda:self.asset,self)
         top.addWidget(self.share_button)
@@ -296,10 +310,13 @@ class Viewer(QDialog):
         self.original_loaded = False
         self.loading_original = original
         self.faces = []
-        self.playing_video = bool(self.asset and self.asset.get('media_kind')=='video'
+        live = bool(self.asset and self.asset.get('live_id') and not self.frame_only)
+        self.playing_video = bool(self.asset and (self.asset.get('media_kind')=='video' or live)
                                   and not (self.frame_only or still_frame or original))
+        self.live_toggle.setVisible(live)
+        self.live_toggle.setChecked(live and self.playing_video)
         for name in ('fit','actual'):
-            self.controls[name].setEnabled(bool(self.asset) and not self.playing_video)
+            self.controls[name].setEnabled(bool(self.asset) and (not self.playing_video or live and name=='actual'))
         self.controls['original'].setEnabled(bool(self.asset))
         self.face_boxes_check.setEnabled(bool(self.asset) and not self.playing_video)
         self.share_button.setVisible(bool(self.asset))
@@ -325,6 +342,7 @@ class Viewer(QDialog):
                 from .video_player import VideoPane
                 self.video_pane = VideoPane(self.cfg,self,self.backend)
                 self.video_pane.frameRequested.connect(self.show_video_frame)
+                self.video_pane.liveFailed.connect(self.live_failed, Qt.QueuedConnection)
                 self.video_pane.assetChanged.connect(self.video_asset_changed)
                 self.media_stack.addWidget(self.video_pane)
             self.scene.clear()
@@ -349,6 +367,12 @@ class Viewer(QDialog):
             self.prefetch()
         if self.backend:
             self.backend.send(action="faces", asset_id=self.asset["id"], unit_id=self.asset.get('unit_id'))
+
+    def live_failed(self,asset_id,token):
+        if (not self.finished_cleanup and self.playing_video and self.asset and self.asset.get('live_id')==asset_id
+                and self.video_pane.generation==token):
+            self.load(asset=self.asset,still_frame=True)
+            self.label.setText(self.caption_text()+' · движение недоступно')
 
     def show_video_frame(self):
         if self.video_pane and self.asset:
@@ -465,7 +489,9 @@ class Viewer(QDialog):
         except (ValueError,TypeError):
             date='Дата неизвестна'
         text=f"{self.position + 1} · {self.asset['filename']} · {date}"
-        if self.asset.get('media_kind')=='video':
+        if self.asset.get('live_id'):
+            text+=' · Live Photo'
+        elif self.asset.get('media_kind')=='video':
             text+=' · видео' if self.playing_video else ' · кадр '+timestamp_text(self.asset.get('timestamp_ms'))
         return text
 
@@ -564,71 +590,16 @@ class MainWindow(Workspace, QMainWindow):
         self.setWindowTitle("FotoArchive — личная фототека")
         self.resize(1480, 940)
         self.setMinimumSize(1060, 680)
-        central = QWidget()
+        from .studio import StudioBackground
+        central = StudioBackground()
         self.setCentralWidget(central)
         outer = QVBoxLayout(central)
-        outer.setContentsMargins(10, 8, 10, 6)
-        outer.setSpacing(5)
-        header = QHBoxLayout()
-        brand = QVBoxLayout()
-        title = QLabel("FotoArchive")
-        title.setStyleSheet('font-size:13pt; font-weight:600;')
-        brand.addWidget(title)
-        subtitle = QLabel("Локальный каталог фотографий")
-        subtitle.setObjectName("muted")
-        subtitle.hide()
-        header.addLayout(brand)
-        self.back_button = QPushButton('←')
-        self.forward_button = QPushButton('→')
-        self.back_button.setToolTip('Назад · Alt+←')
-        self.forward_button.setToolTip('Вперёд · Alt+→')
-        header.addWidget(self.back_button)
-        header.addWidget(self.forward_button)
-        header.addStretch()
-        self.summary = QLabel("Открываю каталог…")
-        self.summary.hide()
-        add = QPushButton("Добавить папки")
-        add.clicked.connect(self.add_folder)
-        add.hide()
-        self.rotation_button = QPushButton('Поворот фото')
-        self.rotation_button.clicked.connect(self.orientation_dialog)
-        self.rotation_button.hide()
-        models = QPushButton("Модели")
-        models.clicked.connect(self.models_dialog)
-        models.hide()
-        self.sidebar_toggle = QPushButton('Папки')
-        self.details_toggle = QPushButton('Сведения')
-        for button in (self.sidebar_toggle,self.details_toggle):
-            button.setCheckable(True)
-            header.addWidget(button)
-        self.library_menu = QPushButton('Библиотека ▾')
-        header.addWidget(self.library_menu)
-        outer.addLayout(header)
-        search_row = QHBoxLayout()
-        self.search_box = QLineEdit()
-        self.search_box.setObjectName("searchBox")
-        self.search_box.setPlaceholderText("Например: люди у реки, соревнования в зале, три человека без автомобиля…")
-        self.search_box.setMinimumHeight(32)
-        self.search_box.returnPressed.connect(self.search)
-        self.search_box.textEdited.connect(self.edit_query)
-        search_row.addWidget(self.search_box, 1)
-        self.complex_check = QCheckBox("Проверять условия на фото")
-        self.complex_check.setToolTip("Дополнительная проверка количества, действий и исключений. Результаты появляются постепенно.")
-        search_row.addWidget(self.complex_check)
-        find = QPushButton("Найти")
-        find.setObjectName("primary")
-        find.clicked.connect(self.search)
-        search_row.addWidget(find)
-        clear = QPushButton("Сбросить поиск")
-        clear.setToolTip("Снять поиск по человеку и текстовый запрос. Папка и период сохранятся.")
-        clear.clicked.connect(self.clear_query)
-        search_row.addWidget(clear)
-        outer.addLayout(search_row)
-        self.message = ElideLabel("Визуальные эмбеддинги, описания и поиск по лицам. Всё обрабатывается локально.")
-        self.message.setFixedHeight(22)
+        outer.setContentsMargins(0,0,0,0)
+        outer.setSpacing(0)
+        self.build_header(outer)
+        self.message = ElideLabel("Поиск по смыслу, описаниям и лицам")
         self.message.setObjectName("muted")
         self.message.setTextFormat(Qt.PlainText)
-        outer.addWidget(self.message)
         self.face_panel = FaceFilterPanel()
         self.face_panel.clearRequested.connect(self.clear_person)
         self.face_panel.removeExample.connect(self.remove_face_example)
@@ -707,13 +678,20 @@ class MainWindow(Workspace, QMainWindow):
             progress_row.addLayout(box)
             self.progress_bars[key] = (text, bar, label)
         outer.addLayout(progress_row)
-        compact_footer = QHBoxLayout()
+        tools = QFrame()
+        tools.setObjectName('galleryTools')
+        compact_footer = QHBoxLayout(tools)
+        compact_footer.setContentsMargins(6,1,6,1)
+        compact_footer.setSpacing(5)
         self.compact_status = ElideLabel('Открываю каталог…')
-        compact_footer.addWidget(self.compact_status,1)
+        self.compact_status.setObjectName('muted')
         self.processing_toggle = QPushButton('Обработка ▾')
         self.processing_toggle.setCheckable(True)
         compact_footer.addWidget(self.processing_toggle)
-        main_outer.addLayout(compact_footer)
+        compact_footer.addWidget(self.compact_status,3)
+        compact_footer.addWidget(self.message,2)
+        compact_footer.addLayout(self.gallery_tools)
+        main_outer.addWidget(tools)
         self.install_workspace()
         self.update_face_panel()
         self.rotation_refresh = QTimer(self)
@@ -731,21 +709,23 @@ class MainWindow(Workspace, QMainWindow):
     def build_filters(self):
         panel = QFrame()
         self.sidebar = panel
-        panel.setObjectName("panel")
-        panel.setMinimumWidth(220)
+        panel.setObjectName("rail")
+        panel.setMinimumWidth(252)
         panel.setMaximumWidth(360)
         layout = QVBoxLayout(panel)
         self.sidebar_layout = layout
-        layout.setContentsMargins(8,8,8,8)
-        title = QLabel("Архив")
-        title.setObjectName("section")
-        layout.addWidget(title)
+        layout.setContentsMargins(9,6,9,5)
+        layout.setSpacing(2)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
         content = QWidget()
-        form = QFormLayout(content)
-        form.setRowWrapPolicy(QFormLayout.WrapAllRows)
+        form = QVBoxLayout(content)
+        form.setContentsMargins(3,3,5,4)
+        form.setSpacing(4)
+        content.setObjectName('inlineFilters')
+        scroll.setObjectName('filterScroll')
+        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
         self.folder_combo = QComboBox()
         self.folder_combo.addItem("Все выбранные папки", "")
         self.folder_combo.setParent(panel)
@@ -756,8 +736,15 @@ class MainWindow(Workspace, QMainWindow):
         self.media_combo.setParent(panel)
         self.media_combo.hide()
         self.media_combo.currentIndexChanged.connect(lambda _:self.search() if not self._restoring_controls else None)
-        self.date_enabled = QCheckBox("Период съёмки · EXIF")
-        form.addRow(self.date_enabled)
+        self.date_enabled = QCheckBox("Дата съёмки")
+        self.date_enabled.setToolTip("Ограничить период по дате съёмки из метаданных")
+        date_title = QHBoxLayout()
+        date_title.addWidget(self.date_enabled)
+        date_title.addStretch()
+        self.unknown = QCheckBox("Без даты")
+        self.unknown.setToolTip("Только файлы без известной даты съёмки")
+        date_title.addWidget(self.unknown)
+        form.addLayout(date_title)
         from PySide6.QtCore import QDate
         self.date_from = QDateEdit(QDate(2003, 1, 1))
         self.date_to = QDateEdit(QDate(2003, 12, 31))
@@ -769,38 +756,72 @@ class MainWindow(Workspace, QMainWindow):
         self.date_slider.rangeCommitted.connect(self.commit_dates)
         self.date_from.dateChanged.connect(self.edit_dates)
         self.date_to.dateChanged.connect(self.edit_dates)
-        form.addRow(self.date_slider)
-        form.addRow("Начало", self.date_from)
-        form.addRow("Конец", self.date_to)
+        form.addWidget(self.date_slider)
+        self.date_slider.setMaximumHeight(52)
+        dates = QHBoxLayout()
+        dates.setSpacing(3)
+        for field,title in ((self.date_from,'Начало периода'),(self.date_to,'Конец периода')):
+            field.setAccessibleName(title)
+            field.setToolTip(title)
+            field.setMinimumWidth(86)
+            field.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+            dates.addWidget(field,1)
+        form.addLayout(dates)
         self.slider_dates(self.date_slider.lower, self.date_slider.upper)
-        self.unknown = QCheckBox("Без даты съёмки")
-        form.addRow(self.unknown)
         self.unknown.toggled.connect(lambda checked: self.date_enabled.setChecked(False) if checked else None)
         self.date_enabled.toggled.connect(lambda checked: self.unknown.setChecked(False) if checked else None)
         self.format_combo = QComboBox()
         self.format_combo.addItem("Все форматы", "")
-        form.addRow("Формат", self.format_combo)
         self.camera_combo = QComboBox()
         self.camera_combo.addItem("Все камеры", "")
-        form.addRow("Камера", self.camera_combo)
-        scroll.setWidget(content)
-        layout.addWidget(scroll, 1)
-        apply = QPushButton("Применить фильтры")
+        for combo,title in ((self.format_combo,'Формат'),(self.camera_combo,'Камера')):
+            combo.setAccessibleName(title)
+            combo.setMinimumWidth(80)
+            combo.setSizePolicy(QSizePolicy.Ignored,QSizePolicy.Fixed)
+            form.addWidget(combo)
+        form.addWidget(self.complex_check)
+        commands = QHBoxLayout()
+        apply = QPushButton("Применить")
         apply.setObjectName("primary")
         apply.clicked.connect(self.search)
-        apply.hide()
-        reset = QPushButton("Сбросить фильтры")
+        commands.addWidget(apply)
+        reset = QPushButton("Сбросить")
+        reset.setToolTip("Сбросить фильтры, включая папку и тип файлов")
         reset.clicked.connect(self.reset_filters)
-        layout.addWidget(reset)
+        commands.addWidget(reset)
+        form.addLayout(commands)
+        form.addStretch()
+        scroll.setWidget(content)
+        self.filter_page = scroll
+        scroll.setMinimumHeight(116)
+        scroll.setMaximumHeight(246)
         self.splitter.addWidget(panel)
 
     def build_gallery(self):
         body = QWidget()
         layout = QVBoxLayout(body)
-        layout.setContentsMargins(0, 0, 0, 0)
-        self.breadcrumbs = ElideLabel('Весь архив')
-        layout.addWidget(self.breadcrumbs)
+        layout.setContentsMargins(6,1,4,0)
+        layout.setSpacing(1)
         controls = QHBoxLayout()
+        controls.setContentsMargins(3,0,0,0)
+        controls.setSpacing(3)
+        heading = QHBoxLayout()
+        heading.setSpacing(8)
+        self.breadcrumbs = ElideLabel('Весь архив')
+        self.breadcrumbs.setObjectName('heading')
+        self.breadcrumbs.setFixedHeight(24)
+        heading.addWidget(self.breadcrumbs,2)
+        self.result_label = ElideLabel('Фотографии')
+        self.result_label.setObjectName('muted')
+        self.result_label.setFixedHeight(22)
+        heading.addWidget(self.result_label,3)
+        controls.addLayout(heading,1)
+        group = QFrame()
+        group.setObjectName('segments')
+        media = QHBoxLayout(group)
+        media.setContentsMargins(2,1,2,1)
+        media.setSpacing(1)
+        controls.addWidget(group,0,Qt.AlignVCenter)
         self.media_buttons = {}
         self.media_group = QButtonGroup(self)
         for number,(key,label) in enumerate([('','Все'),('photo','Фото'),('video','Видео')]):
@@ -809,17 +830,17 @@ class MainWindow(Workspace, QMainWindow):
             button.clicked.connect(lambda checked=False,n=number:self.media_combo.setCurrentIndex(n))
             self.media_group.addButton(button)
             self.media_buttons[key] = button
-            controls.addWidget(button)
-        controls.addStretch()
+            media.addWidget(button)
         self.sort_combo = QComboBox()
         for label,key in [('Сначала новые','newest'),('Сначала старые','oldest'),('По имени','name'),('По добавлению','added')]:
             self.sort_combo.addItem(label,key)
-        controls.addWidget(self.sort_combo)
-        self.stacks_check = QCheckBox('Стопки')
+        self.sort_combo.setParent(body)
+        self.sort_combo.hide()
+        controls.addWidget(self.sort_menu_button())
+        self.stacks_check = QPushButton('Стопки')
+        self.stacks_check.setCheckable(True)
         self.stacks_check.setToolTip('Версии и серии показываются одной обложкой. Каждый кадр участвует в поиске.')
-        controls.addWidget(self.stacks_check)
-        self.map_toggle = QPushButton('Карта')
-        self.map_toggle.setCheckable(True)
+        self.map_toggle = self.icon_button('place','Карта',True)
         controls.addWidget(self.map_toggle)
         layout.addLayout(controls)
         chip_scroll = QScrollArea()
@@ -827,7 +848,8 @@ class MainWindow(Workspace, QMainWindow):
         chip_scroll.setFrameShape(QFrame.NoFrame)
         chip_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         chip_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        chip_scroll.setFixedHeight(47)
+        chip_scroll.setObjectName('activeFilters')
+        chip_scroll.setFixedHeight(30)
         self.chips_panel = chip_scroll
         chip_contents = QWidget()
         self.chips_layout = QHBoxLayout(chip_contents)
@@ -835,14 +857,13 @@ class MainWindow(Workspace, QMainWindow):
         chip_scroll.setWidget(chip_contents)
         layout.addWidget(chip_scroll)
         top = QHBoxLayout()
-        self.result_label = QLabel("Фотографии")
-        self.result_label.setObjectName("section")
-        top.addWidget(self.result_label, 1)
+        top.addStretch()
+        self.selection_tools(top)
         self.refresh_results_button = QPushButton("Показать новые фото")
         self.refresh_results_button.setToolTip("Показать актуальный список с текущими фильтрами. Сканирование папок не запускается.")
         self.refresh_results_button.clicked.connect(self.search)
         policy = self.refresh_results_button.sizePolicy()
-        policy.setRetainSizeWhenHidden(True)
+        policy.setRetainSizeWhenHidden(False)
         self.refresh_results_button.setSizePolicy(policy)
         self.refresh_results_button.hide()
         top.addWidget(self.refresh_results_button)
@@ -853,25 +874,40 @@ class MainWindow(Workspace, QMainWindow):
         self.verdict_combo.setVisible(False)
         top.addWidget(self.verdict_combo)
         layout.addLayout(top)
-        period = QHBoxLayout()
-        self.month_header = QLabel()
+        period = self.gallery_tools = QHBoxLayout()
+        period.setSpacing(3)
+        self.month_header = ElideLabel('')
         self.month_header.setObjectName('section')
+        self.month_header.setFixedWidth(118)
         period.addWidget(self.month_header,1)
         self.timeline_combo = QComboBox()
         self.timeline_combo.addItem('Перейти к дате…','')
-        self.timeline_combo.setMaximumWidth(200)
+        self.timeline_combo.setMaximumWidth(162)
+        self.timeline_combo.setMinimumWidth(42)
         period.addWidget(self.timeline_combo)
+        period.addWidget(self.bin_button)
+        period.addWidget(self.stacks_check)
         self.layout_combo = QComboBox()
-        self.layout_combo.addItems(['Плотно','Пропорции','Целиком'])
+        self.layout_combo.addItems(['Плотно','Пропорции','Целиком','Мозаика'])
         self.layout_combo.setToolTip('Целиком — одинаковые ячейки без обрезки кадра')
-        period.addWidget(self.layout_combo)
+        self.layout_combo.setParent(body)
+        self.layout_combo.hide()
+        from .icons import symbol_icon
+        self.layout_button = QPushButton(symbol_icon('mosaic'),'')
+        self.layout_button.setAccessibleName('Компоновка миниатюр')
+        period.addWidget(self.layout_button)
+        self.zoom_less = self.icon_button('minus','Уменьшить миниатюры')
+        period.addWidget(self.zoom_less)
         self.thumbnail_size = QSlider(Qt.Horizontal)
         self.thumbnail_size.setRange(120,420)
         self.thumbnail_size.setValue(220)
         self.thumbnail_size.setFixedWidth(100)
         self.thumbnail_size.setToolTip('Размер миниатюр · Ctrl + колесо')
         period.addWidget(self.thumbnail_size)
-        layout.addLayout(period)
+        self.zoom_more = self.icon_button('plus','Увеличить миниатюры')
+        period.addWidget(self.zoom_more)
+        for ctrl,delta in [(self.zoom_less,-24),(self.zoom_more,24)]:
+            ctrl.clicked.connect(lambda checked=False,d=delta:self.thumbnail_size.setValue(self.thumbnail_size.value()+d))
         self.map_panel = QWidget()
         map_layout = QVBoxLayout(self.map_panel)
         map_layout.setContentsMargins(0,0,0,0)
@@ -892,9 +928,15 @@ class MainWindow(Workspace, QMainWindow):
         map_legend.setWordWrap(True)
         map_layout.addWidget(map_legend)
         map_actions = QHBoxLayout()
-        for label,callback in [('Искать в этой области',lambda:self.select_map_bounds(self.map_widget.visible_bounds())),
+        self.map_follow = QCheckBox('В пределах карты')
+        self.map_follow.setToolTip('Обновлять каталог при перемещении и изменении масштаба карты')
+        self.map_follow.clicked.connect(lambda on:self.map_settled() if on else self.select_map_bounds(''))
+        map_actions.addWidget(self.map_follow)
+        for label,callback in [('Зафиксировать',lambda:self.select_map_bounds(self.map_widget.visible_bounds())),
                                ('Снять область',lambda:self.select_map_bounds('')),('К снимкам',self.map_widget.fit_points),('Весь мир',self.map_widget.reset)]:
             button = QPushButton(label)
+            if label == 'Зафиксировать':
+                button.setToolTip('Искать в этой области даже после перемещения карты')
             button.clicked.connect(callback)
             map_actions.addWidget(button)
         map_layout.addLayout(map_actions)
@@ -934,7 +976,9 @@ class MainWindow(Workspace, QMainWindow):
         self.gallery.doubleClicked.connect(self.view_photo)
         open_shortcut = QShortcut(QKeySequence('Return'),self.gallery,activated=lambda:self.view_photo(self.gallery.currentIndex()))
         open_shortcut.setContext(Qt.WidgetWithChildrenShortcut)
-        self.canvas_splitter.addWidget(self.gallery)
+        self.mode_pages = QStackedWidget()
+        self.mode_pages.addWidget(self.gallery)
+        self.canvas_splitter.addWidget(self.mode_pages)
         self.canvas_splitter.setStretchFactor(1,1)
         layout.addWidget(self.canvas_splitter, 1)
         self.empty_label = QLabel("Здесь появятся фотографии. Нажмите «Добавить папки», чтобы начать.")
@@ -963,13 +1007,24 @@ class MainWindow(Workspace, QMainWindow):
     def build_details(self):
         panel = QFrame()
         self.details_panel = panel
-        panel.setObjectName("panel")
+        panel.setObjectName("info")
         panel.setMinimumWidth(260)
         panel.setMaximumWidth(430)
         outer = QVBoxLayout(panel)
-        label = QLabel("О фотографии")
+        label = QLabel("Сведения")
         label.setObjectName("section")
-        outer.addWidget(label)
+        title = QHBoxLayout()
+        title.addWidget(label,1)
+        from .icons import symbol_icon
+        self.pin_details = QPushButton(symbol_icon('pin'),'Закрепить')
+        self.pin_details.setCheckable(True)
+        self.pin_details.setToolTip('Оставлять сведения справа при смене снимка и режима')
+        title.addWidget(self.pin_details)
+        close = QPushButton('×')
+        close.setAccessibleName('Скрыть сведения')
+        close.clicked.connect(lambda:self.details_toggle.setChecked(False))
+        title.addWidget(close)
+        outer.addLayout(title)
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setFrameShape(QFrame.NoFrame)
@@ -1001,13 +1056,15 @@ class MainWindow(Workspace, QMainWindow):
         self.details.setAlignment(Qt.AlignLeft | Qt.AlignTop)
         self.details.setText("<p style='color:#82909a'>Выберите фотографию, чтобы увидеть дату съёмки, сведения и описание.</p>")
         layout.addWidget(self.details, 1)
-        for title, callback in [("Найти похожие", self.similar), ("Открыть просмотр", lambda: self.view_photo(self.gallery.currentIndex())), ("Открыть оригинал", self.external_open), ("Показать в Проводнике", self.reveal)]:
-            button = QPushButton(title)
+        actions = QHBoxLayout()
+        for icon,title,callback in [('search','Найти похожие',self.similar),
+                ('fit','Открыть просмотр', lambda: self.view_photo(self.gallery.currentIndex())),
+                ('original','Открыть оригинал',self.external_open),('folder','Показать в Проводнике',self.reveal),
+                ('place','Указать место…',self.assign_place)]:
+            button = self.icon_button(icon,title)
             button.clicked.connect(callback)
-            outer.addWidget(button)
-        place = QPushButton('Указать место…')
-        place.clicked.connect(self.assign_place)
-        outer.addWidget(place)
+            actions.addWidget(button)
+        outer.addLayout(actions)
         self.splitter.addWidget(panel)
 
     def slider_dates(self, lower, upper):
@@ -1028,11 +1085,14 @@ class MainWindow(Workspace, QMainWindow):
         self.date_enabled.setChecked(True)
 
     def commit_dates(self):
-        self.date_enabled.setChecked(True)
+        full = (self.date_slider.lower,self.date_slider.upper)==(self.date_slider.minimum,self.date_slider.maximum)
+        self.unknown.setChecked(False)
+        self.date_enabled.setChecked(not full)
         self.search()
 
     def filters(self):
         return asdict(Filters(folder=self.folder_combo.currentData() or "", media_kind=self.media_combo.currentData() or '',
+            collection_id=self.collection_id,
             date_from=self.date_from.date().toString("yyyy-MM-dd") if self.date_enabled.isChecked() else "",
             date_to=self.date_to.date().toString("yyyy-MM-dd") if self.date_enabled.isChecked() else "",
             unknown_date=self.unknown.isChecked(), extension=self.format_combo.currentData() or "",
@@ -1107,6 +1167,10 @@ class MainWindow(Workspace, QMainWindow):
     def restore_gallery_position(self, restore, request_id, attempt=0):
         if request_id != self.request_id or not self.model.rowCount():
             return
+        if self.active_view==2:
+            self.culling.film.scrollTo(self.gallery.currentIndex(),QListView.PositionAtCenter)
+            self._stack_change = None
+            return
         row = min(restore['row'], self.model.rowCount() - 1)
         # In a batched QListView the anchor can already have a rectangle while
         # the scroll range still covers only the first batch. Wait for the last
@@ -1136,6 +1200,7 @@ class MainWindow(Workspace, QMainWindow):
         self.search()
 
     def reset_filters(self):
+        self.collection_id = ''
         self._restoring_controls = True
         for combo in (self.folder_combo, self.media_combo, self.format_combo, self.camera_combo):
             combo.setCurrentIndex(0)
@@ -1143,6 +1208,7 @@ class MainWindow(Workspace, QMainWindow):
         self.unknown.setChecked(False)
         self.date_slider.setRange(self.date_slider.minimum, self.date_slider.maximum)
         self.place_query.clear()
+        self.map_follow.setChecked(False)
         self.geo_bounds = ''
         self.gps_check.setChecked(False)
         self.subfolders.setChecked(True)
@@ -1158,6 +1224,8 @@ class MainWindow(Workspace, QMainWindow):
                           **({'layout_until':offset+self.model.PAGE_SIZE} if offset>self.model.rowCount() else {}))
 
     def scroll_more(self):
+        if self.active_view==2:
+            return
         bar = self.gallery.verticalScrollBar()
         if not self.loading and bar.maximum() - bar.value() < max(500, self.gallery.viewport().height() * 2) and self.model.canFetchMore():
             self.model.fetchMore()
@@ -1172,7 +1240,7 @@ class MainWindow(Workspace, QMainWindow):
     def apply_search_page(self, page):
         self.page_total = page["page_total"]
         self.model.accept_page(page["offset"], page["items"], self.page_total, page.get("has_more", False),
-                               layout_geometry=page.get('layout_geometry'))
+                               layout_geometry=page.get('layout_geometry'),layout_ids=page.get('layout_ids'))
 
     def similar(self):
         if self.selected_asset:
@@ -1294,13 +1362,18 @@ class MainWindow(Workspace, QMainWindow):
             elif self.conditions and self.verdict_combo.currentData():
                 text = 'В этой группе пока нет материалов. Посмотрите всех кандидатов или продолжите проверку условий.'
                 actions.append(('Все кандидаты',lambda:self.verdict_combo.setCurrentIndex(0)))
+            elif self.collection_id and len(entries)==1:
+                text = 'Подборка пока пуста. Вернитесь в каталог, выделите файлы и нажмите «В подборку».'
+            elif self.folder_combo.currentData() and not self.subfolders.isChecked():
+                text = 'В самой папке совпадений нет. Проверьте вложенные папки.'
+                actions.append(('Включить подпапки',lambda:self.subfolders.setChecked(True)))
             elif entries:
-                text = 'По этим условиям материалов не найдено. Попробуйте снять один из фильтров; остальные сохранятся.'
+                text = 'По этим условиям материалов не найдено. Попробуйте снять один из фильтров.'
             else:
                 text = 'Здесь пока нет готовых материалов. Добавьте папки или дождитесь подготовки каталога.'
                 actions.append(('Добавить папки',self.add_folder))
             if not self.loading:
-                actions += [('Снять: '+title,remove) for title,remove,_ in entries[:3]]
+                actions += [('Снять: '+title,remove) for title,remove,_ in entries[:3-len(actions)]]
             self.empty_label.setText(text)
             self.empty_actions_layout.addStretch()
             for title,callback in actions:
@@ -1328,8 +1401,12 @@ class MainWindow(Workspace, QMainWindow):
         if not asset:
             return
         if not self.selected_asset or self.selected_asset["id"] != asset["id"]:
+            if previous is not None and previous.isValid() and not self.pin_details.isChecked():
+                self.details_toggle.setChecked(False)
             self.details_scroll.verticalScrollBar().setValue(0)
         self.selected_asset = asset
+        if self.view_mode.currentIndex()==2:
+            self.culling.display(index)
         self.save_context_timer.start()
         pixmap = QPixmap(asset.get("thumbnail") or "")
         self.detail_image.setPhoto(pixmap)
@@ -1341,7 +1418,9 @@ class MainWindow(Workspace, QMainWindow):
                   f"<p><b>Дата съёмки · {'метаданные видео' if asset.get('media_kind') == 'video' else 'EXIF'}</b><br>{html.escape(date_text)}</p>",
                   f"<p>{asset['width']} × {asset['height']} · {asset['extension'].upper().lstrip('.')} · {asset['size']/1024**2:.2f} МБ</p>",
                   f"<p>{html.escape(asset.get('camera') or 'Камера не указана')}</p>"]
-        if asset.get('media_kind') == 'video':
+        if asset.get('live_id'):
+            blocks.append('<p><b>Live Photo</b> · циклическое воспроизведение</p>')
+        elif asset.get('media_kind') == 'video':
             from .video import search_coverage_text
             blocks.append(f"<p><b>Видео · {timestamp_text(asset.get('duration_ms'))}</b><br>Найденный кадр: {timestamp_text(asset.get('timestamp_ms'))}. "
                           +html.escape(search_coverage_text(asset))+'</p>')
@@ -1365,6 +1444,17 @@ class MainWindow(Workspace, QMainWindow):
         if asset.get("face_score") is not None:
             blocks.append(f"<p>Сходство лиц: {asset['face_score']:.3f} · оценка модели</p>")
         if asset.get("description"):
+            try:
+                observation = json.loads(asset.get('observations_json') or '{}')
+            except (ValueError,TypeError):
+                observation = {}
+            if observation.get('scope') in ('segment','video'):
+                if observation.get('audio_description'):
+                    blocks.append('<h4>Звук</h4><p>'+html.escape(observation['audio_description'])+'</p>')
+                if observation.get('speech'):
+                    blocks.append('<h4>Речь</h4><p>'+html.escape(observation['speech'])+'</p>')
+                if observation.get('people'):
+                    blocks.append('<h4>Люди</h4><p>'+html.escape(', '.join(p['name'] for p in observation['people']))+'</p>')
             blocks += ["<h4>Описание · оценка модели</h4>", f"<p>{html.escape(asset['description'])}</p>"]
         else:
             blocks += ["<p style='color:#82909a'>Описание ещё не подготовлено.</p>"]
@@ -1383,18 +1473,22 @@ class MainWindow(Workspace, QMainWindow):
 
     def clear_details(self):
         self.selected_asset = None
+        if self.view_mode.currentIndex()==2:
+            self.culling.clear()
         self.detail_image.setPhoto(QPixmap())
         self.face_hint.setText("Выберите фотографию для поиска по лицу.")
         self.details.setText("<p style='color:#82909a'>Выберите фотографию, чтобы увидеть её сведения.</p>")
 
     def view_photo(self, index):
         if index.isValid():
+            self.gallery.stop_hover()
             viewer = Viewer(self.model, index.row(), self.cfg, self, self.backend)
             viewer.personSelected.connect(self.find_person)
             viewer.exec()
             viewer.deleteLater()
 
     def open_video_moment(self, asset, moment=False):
+        self.gallery.stop_hover()
         from .video import asset_at_moment
         row = next((offset+i for offset,items in self.model.blocks.items()
                     for i,item in enumerate(items) if item['id']==asset['id']),None)
@@ -1488,7 +1582,7 @@ class MainWindow(Workspace, QMainWindow):
                 return
             if not event.get('saved'):
                 self._live_status_received = True
-        if self.workspace_event(event):
+        if self.collection_event(event) or self.workspace_event(event):
             return
         kind = event["type"]
         if kind == 'remote_status':
@@ -1502,6 +1596,9 @@ class MainWindow(Workspace, QMainWindow):
             self.show_library_check(check)
             if check.get('phase') == 'complete' and any(check.get(k) for k in ('added', 'changed', 'removed', 'restored')):
                 self.search(preserve_position=True)
+            return
+        if kind == 'live_photos_ready':
+            self.search(preserve_position=self.mode=='browse')
             return
         if kind == 'orientation_progress':
             stats = event['stats']
@@ -1524,6 +1621,7 @@ class MainWindow(Workspace, QMainWindow):
             self.semantic = event.get("semantic", False)
             self.mode = event.get("mode", "semantic" if self.semantic else "browse")
             self.sort_combo.setEnabled(self.mode=='browse')
+            self.sort_button.setEnabled(self.mode=='browse')
             if self.mode == "face":
                 for face in event.get("examples", []):
                     if face["id"] in self.face_examples:
@@ -1550,7 +1648,8 @@ class MainWindow(Workspace, QMainWindow):
             self.model.reset_result(event["items"], self.page_total, event.get("has_more", False),
                                     offset=event.get('offset', 0), loaded_count=restore.get('loaded_count', 0) if restore else 0,
                                     geometry_prefix=stack_change['geometry_prefix'] if stack_change else None,
-                                    layout_geometry=restore.get('layout_geometry') if restore else None)
+                                    layout_geometry=restore.get('layout_geometry') if restore else None,
+                                    layout_ids=restore.get('layout_ids') if restore else None)
             self.clear_details()
             if event["items"]:
                 self.gallery.setCurrentIndex(self.model.index(restore['selected_row'] if restore else 0))
@@ -1567,6 +1666,7 @@ class MainWindow(Workspace, QMainWindow):
         elif kind == "verified":
             verdict = self.verdict_combo.currentData() or ""
             if verdict:
+                self.gallery.clearSelection()
                 self.view_id += 1
             total = event["groups"][verdict]
             if self.stacks_check.isChecked():
@@ -1614,7 +1714,7 @@ class MainWindow(Workspace, QMainWindow):
                 self.source_inventory = event['inventory']
             total = self.source_inventory.get('total') or self.source_inventory.get('last_total') or stats.get('total',0)
             done = self.source_inventory.get('counts',{}).get('scanned',stats.get('metadata',0))
-            self.compact_status.setText(f"Каталог {done:,} / {total:,} · поиск {stats.get('embeddings',0):,} · лиц {stats.get('faces',0):,} · ошибок {stats.get('errors',0):,}".replace(',',' '))
+            self.compact_status.setText(f"Каталог {done:,} / {total:,} · поиск {stats.get('embeddings',0):,} · проверено на лица {stats.get('faces',0):,} · найдено лиц {stats.get('detected_faces',0):,} · ошибок {stats.get('errors',0):,}".replace(',',' '))
             pipeline = event.get('pipeline',{})
             self.show_library_check(pipeline.get('library_check'), event['paused'])
             if pipeline:
@@ -1632,8 +1732,8 @@ class MainWindow(Workspace, QMainWindow):
                 elif not event.get('local_enabled',True):
                     gpu = 'завершает текущее описание' if pipeline.get('caption_running') else 'локальная обработка выключена'
                 frames = stats.get('video_frames', {})
-                frame_text = (f"  ·  Кадры видео: поиск {frames.get('embedding', 0)}, лица {frames.get('faces', 0)}, "
-                              f"описания {frames.get('caption', 0)} из {frames['total']}") if frames.get('total') else ''
+                frame_text = (f"  ·  Кадры видео: поиск {frames.get('embedding', 0)} из {frames['total']}, "
+                              f"лица {frames.get('faces', 0)} из {frames['total']}") if frames.get('total') else ''
                 self.pipeline_label.setText(cpu + '  ·  GPU: ' + gpu + ('  ·  сканирование папок' if event.get('scanning') else '') + frame_text)
             if stats["metadata"] != self.last_metadata_count:
                 self.last_metadata_count = stats["metadata"]
@@ -1665,9 +1765,10 @@ class MainWindow(Workspace, QMainWindow):
             if event.get("scanning") and not pipeline:
                 self.stage_label.setText("Сканирую выбранные папки…")
         elif kind == "working":
-            names = {"metadata": "Подготовка каталога", "embedding": "Поисковый индекс", "caption": "Описание фотографии", "query": "Сложный поиск", "faces": "Поиск лиц", "location": "Место съёмки", "orientation": "Проверка ориентации", "rotation": "Поворот и обновление поиска"}
+            names = {"metadata": "Подготовка каталога", "embedding": "Поисковый индекс", "caption": "Описание фотографии", "video": "Видео и звук", "query": "Сложный поиск", "faces": "Поиск лиц", "location": "Место съёмки", "orientation": "Проверка ориентации", "rotation": "Поворот и обновление поиска"}
             self.stage_label.setText(names.get(event["stage"], event["stage"]) + " · " + event["filename"])
         elif kind in {"catalog_ready", "ready", "scan_done", "index_done"}:
+            self.backend.send(action='library_collections')
             if "includes" in event:
                 self.cfg.includes = event["includes"]
             self.update_facets(event.get("facets", {}))
@@ -1711,13 +1812,30 @@ class MainWindow(Workspace, QMainWindow):
         for key, (label, bar, name) in self.progress_bars.items():
             done = counts.get('scanned' if key == 'metadata' else key, self.latest_stats.get(key, 0))
             if ready:
-                label.setText(f"{name}  {done:,} / {total:,}".replace(',', ' '))
-                bar.setRange(0, max(1, total))
+                unreadable = counts.get('unreadable', 0)
+                target = total if key == 'metadata' else max(done, total-unreadable)
+                label.setText(f"{name}  {done:,} / {target:,}".replace(',', ' '))
+                bar.setRange(0, max(1, target))
                 bar.setValue(done)
                 tooltip = 'Все изображения (включая RAW) и видео во всех добавленных папках и их подпапках. Видео считается одним файлом.'
                 if key == 'metadata':
                     tooltip += (f"\nПросканировано: {done}. Готово к просмотру: {counts.get('metadata', 0)}."
                                 f" Не удалось прочитать: {counts.get('unreadable', 0)}. Подробности — в списке ошибок.")
+                else:
+                    stage = {'embeddings':'embedding','faces':'faces','captions':'caption','locations':'location'}[key]
+                    errors = self.latest_stats.get('stage_errors', {}).get(stage, 0)
+                    tooltip = (f"Готово файлов: {done:,} из {target:,}. Осталось: {target-done:,}. "
+                               f"Ошибок этапа: {errors:,}.\nНе удалось прочитать при добавлении: {unreadable:,}. "
+                               "Эти файлы исключены из расчёта.").replace(',', ' ')
+                    if key in ('embeddings', 'faces'):
+                        field = 'video_search_remaining' if key == 'embeddings' else 'video_faces_remaining'
+                        tooltip += f"\nСреди оставшихся файлов видео: {counts.get(field, 0)}."
+                    if key == 'faces':
+                        found = self.latest_stats.get('detected_faces', 0)
+                        tooltip += f"\nНайдено лиц: {found:,}. Один человек может встречаться на нескольких снимках и кадрах.".replace(',', ' ')
+                        label.setText(f"Лица  {done:,} / {target:,} · найдено {found:,}".replace(',', ' '))
+                    if key == 'embeddings':
+                        tooltip += "\nПоиск по опорным кадрам доступен до завершения описания видео со звуком."
             elif inventory.get('phase') == 'error':
                 label.setText('Каталог · подсчёт недоступен' if key == 'metadata' else f'{name}  {done:,} / ?'.replace(',', ' '))
                 bar.setRange(0, 1)
@@ -1745,6 +1863,9 @@ class MainWindow(Workspace, QMainWindow):
 
     def closeEvent(self, event):
         self.persist_workspace()
+        self.culling.clear()
+        self.culling.buffer.close()
+        self.culling.basket.pool.waitForDone(3000)
         self.auto_filter.stop()
         self.save_context_timer.stop()
         self.navigation_timer.stop()

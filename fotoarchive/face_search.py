@@ -68,6 +68,51 @@ class FaceSearchStream:
         return hits, bool(self.heap)
 
 
+class CombinedFaceStream:
+    """Scan a filtered face vector batch once for all poses of a person.
+
+    The maximum cosine per face gives the same order as merging individual
+    searches and removing repeated hits. Only matching IDs spill to SQLite.
+    """
+    def __init__(self,catalog,index,vectors,filters,excluded=()):
+        index.collect_flush(wait=True)
+        db = catalog.db
+        refs = np.asarray(vectors,dtype=np.float32)
+        refs = refs / np.maximum(np.linalg.norm(refs,axis=1,keepdims=True),1e-12)
+        query = (index.faces.search().where(index.face_where(filters,excluded)).limit(None)
+                 .select(['unit_id','asset_id','version','vector']))
+        db.executescript('''DROP TABLE IF EXISTS temp.face_ranking;
+            CREATE TEMP TABLE face_ranking(unit_id TEXT,asset_id INTEGER,version INTEGER,face_score REAL);''')
+        batches = query.to_batches(batch_size=2048)
+        try:
+            with db:
+                for batch in batches:
+                    matrix = batch.column('vector').flatten().to_numpy(zero_copy_only=False).reshape(-1,128)
+                    best = np.full(len(matrix),-1.,dtype=np.float32)
+                    for start in range(0,len(refs),32):
+                        scores = np.einsum('ij,kj->ik',matrix,refs[start:start+32])
+                        np.maximum(best,scores.max(axis=1),out=best)
+                    best /= np.maximum(np.linalg.norm(matrix,axis=1),1e-12)
+                    keep = np.flatnonzero(best>=FACE_THRESHOLD)
+                    if len(keep):
+                        rows = batch.select(['unit_id','asset_id','version']).take(keep).to_pylist()
+                        db.executemany('INSERT INTO face_ranking VALUES(?,?,?,?)',
+                            ((r['unit_id'],r['asset_id'],r['version'],min(1.,float(best[i])))
+                             for i,r in zip(keep,rows)))
+        finally:
+            batches.close()
+        db.execute('CREATE INDEX face_order ON face_ranking(face_score DESC,asset_id,unit_id)')
+        self.db,self.offset = db,0
+
+    def next_batch(self,limit=200):
+        # Close the cursor between requests, so the stack renderer can rebuild
+        # its temporary tables on this connection.
+        rows = self.db.execute('''SELECT * FROM face_ranking ORDER BY face_score DESC,asset_id,unit_id
+                                 LIMIT ? OFFSET ?''',(limit+1,self.offset)).fetchall()
+        self.offset += min(limit,len(rows))
+        return [dict(row) for row in rows[:limit]],len(rows)>limit
+
+
 class InvalidFaceExamples(ValueError):
     def __init__(self, face_ids):
         self.invalid_face_ids = face_ids

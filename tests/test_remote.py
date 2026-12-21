@@ -17,6 +17,20 @@ from fotoarchive.catalog import Catalog
 from fotoarchive.media import extract_metadata,sha256
 
 
+def test_gpu_residents_follow_name_and_memory_not_old_pid(monkeypatch):
+    from fotoarchive.remote_service import gpu_state
+    processes = ['4401, tritonserver, 562', '5590, tritonserver, 562',
+                 '142564, /usr/bin/sunshine, 500', '143159, /steam/steamwebhelper, 14']
+    def query(command, **kwargs):
+        return SimpleNamespace(stdout='9, 1812, 32607' if '--query-gpu=' in command[1]
+                               else '\n'.join(processes))
+    monkeypatch.setattr('fotoarchive.remote_service.subprocess.run',query)
+    assert not gpu_state()['foreign']
+    processes.extend(['3206, python, 20','99, tritonserver, 1024','100, sunshine, 900',
+                      '101, tritonserver, 960'])
+    assert [p['pid'] for p in gpu_state()['foreign']] == [3206,99,100,101]
+
+
 def photo_data():
     data=io.BytesIO()
     Image.new('RGB',(96,64),'red').save(data,format='JPEG')
@@ -79,6 +93,19 @@ def test_store_idempotency_model_revision_and_restart(tmp_path):
     store.db.close()
 
 
+def test_cache_skips_eviction_scan_until_high_watermark(tmp_path):
+    store=Store(tmp_path, budget=10000)
+    queries=[]
+    store.db.set_trace_callback(queries.append)
+    try:
+        store.trim(9500)
+        assert not any('ORDER BY used' in q for q in queries)
+        store.trim(9501)
+        assert any('ORDER BY used' in q for q in queries)
+    finally:
+        store.db.close()
+
+
 def test_cache_budget_evicts_only_own_unpinned_objects(tmp_path):
     data=pack(photo_data()); blob=digest(data)
     store=Store(tmp_path,budget=len(data)+20)
@@ -124,6 +151,8 @@ def test_authenticated_http_upload_works_while_gpu_is_busy(tmp_path):
         assert client.post(url+'/lease',json=dict(session='testing-session-1',active=True)).ok
         supervisor.tick()
         data=pack(photo_data());blob=digest(data)
+        miss=client.head(url+'/blobs/'+blob)
+        assert miss.status_code==404 and miss.headers.get('Connection','').lower()!='close'
         assert client.put(url+'/blobs/'+blob,data=data).ok
         assert client.head(url+'/blobs/'+blob).ok
         job=client.post(url+'/jobs',json=dict(session='testing-session-1',blob=blob,stages={'embedding':EMBED_VERSION})).json()
@@ -147,6 +176,50 @@ def test_local_remote_claims_do_not_overlap_and_recover(tmp_path):
     cat.recover()
     assert cat.next_job(('embedding',),asset_id=asset['id']) is not None
     cat.close()
+
+
+def test_search_claim_leaves_later_stages_for_photo_cache_reuse(tmp_path):
+    cat = ready_catalog(tmp_path)
+    asset,jobs = claim_bundle(cat,search_only=True)
+    assert [j['stage'] for j in jobs] == ['embedding']
+    assert set(dict(cat.db.execute("SELECT stage,status FROM jobs WHERE asset_id=? AND status='pending'",
+                                   (asset['id'],)))) == {'faces','caption','location'}
+    cat.close()
+
+
+def test_remote_import_bypasses_older_caption_batches_good_photos_and_resumes(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from fotoarchive.remote_worker import embedding_batch
+    supervisor=Supervisor(tmp_path,probe=lambda *_:dict(utilization=10,foreign=[]))
+    session='import-test-session'
+    supervisor.lease(session,True,search_only=True)
+    store=supervisor.store
+    def submit(data,stages):
+        blob=pack(data)
+        store.put(digest(blob),blob)
+        return store.submit(session,digest(blob),stages)
+    old=submit(photo_data(),{'caption':CAPTION_VERSION})
+    keys=[submit(photo_data()+bytes([i]) if i!=2 else b'broken',{'embedding':EMBED_VERSION}) for i in range(4)]
+    worker=SimpleNamespace(pid=123,stdin=io.StringIO(),poll=lambda:None)
+    supervisor.start=lambda:setattr(supervisor,'worker',worker)
+    supervisor.tick()
+    assert [j['id'] for j in supervisor.current['batch']]==keys
+    gate=threading.Barrier(3,timeout=4)
+    def prepare(image):
+        gate.wait()
+        return image.size
+    model=SimpleNamespace(prepare_pil=prepare,prepared_images=lambda pixels:[np.ones(768)]*len(pixels),
+                          _session=lambda name:SimpleNamespace(get_providers=lambda:['CUDAExecutionProvider']))
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        result=embedding_batch(supervisor.current['batch'],pool,lambda:model,lambda *_:None)
+    supervisor.messages.put((123,result))
+    supervisor.tick()
+    assert supervisor.current is None and store.stats(session)['failed']==1 and store.stats(session)['completed']==3
+    supervisor.lease(session,True)
+    supervisor.tick()
+    assert supervisor.current['id']==old
+    supervisor.worker=None
+    store.db.close()
 
 
 def test_video_bundle_uses_one_timestamp_for_all_stages(tmp_path):

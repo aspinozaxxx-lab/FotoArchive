@@ -2,6 +2,12 @@
 import os
 from pathlib import Path
 
+TRASH_DIR = '.FotoArchive-Trash'
+
+
+def in_trash(root, path):
+    return path.is_relative_to(root / TRASH_DIR)
+
 
 def folder_key(value):
     return value.replace("\\", "/").strip("/").casefold() or "."
@@ -21,6 +27,8 @@ def add_folders(cfg, paths):
         try:
             folder = Path(path).resolve()
             relative = folder.relative_to(root).as_posix()
+            if in_trash(root, folder):
+                raise ValueError('Служебная папка корзины FotoArchive')
             if not folder.is_dir():
                 raise ValueError("Папка недоступна")
             candidates.append(relative)
@@ -63,6 +71,8 @@ def choose_folders(owner):
                 directories = sorted((Path(entry.path) for entry in entries if entry.is_dir(follow_symlinks=False)
                                       and not entry.is_symlink() and not getattr(entry.stat(follow_symlinks=False), "st_file_attributes", 0) & 0x400), key=lambda p:p.name.casefold())
             for folder in directories:
+                if in_trash(owner.cfg.root, folder):
+                    continue
                 relative = folder.relative_to(owner.cfg.root).as_posix()
                 item = QTreeWidgetItem([folder.name, "Подключена со всеми подпапками" if covered(relative, owner.cfg.includes) else "Не подключена"])
                 item.setData(0, Qt.UserRole, str(folder))

@@ -16,7 +16,7 @@ from .media import read_media, save_thumbnail, sha256
 
 def worker_count(requested=0):
     physical = psutil.cpu_count(logical=False) or os.cpu_count() or 2
-    automatic = max(1, physical-2)
+    automatic = max(1, min(physical, (os.cpu_count() or physical)-1))
     # Leave room for the window, decoder buffers, and GPU model host allocations.
     memory_limit = max(1, int(psutil.virtual_memory().available / (512*1024**2)))
     return max(1, min(8, memory_limit, requested or automatic))

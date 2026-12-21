@@ -82,7 +82,9 @@ class Store:
         total += self.db.execute('SELECT coalesce(sum(length(result)),0) FROM jobs').fetchone()[0]
         # Retire a useful batch instead of oscillating at 100% for every photo.
         # A large active reserve remains protected even above the low watermark.
-        target = int(self.budget*.85) if total+extra>self.budget*.95 else self.budget
+        if total+extra <= self.budget*.95:
+            return
+        target = int(self.budget*.85)
         # Active queued inputs and results awaiting catalogue confirmation must
         # survive eviction. Expired sessions can reconstruct their queue.
         pinned = "j.status='running' OR (j.session=? AND (j.status='queued' OR (j.status='done' AND j.ack_session!=j.session)))"
@@ -100,9 +102,14 @@ class Store:
 
     def submit(self, session, blob, stages, context=None):
         context = context or {}
-        if len(json.dumps(context))>12000:
+        if len(json.dumps(context))>256*1024:
             raise ValueError('Context too large')
-        if not stages or len(stages)>4 or any(VERSIONS.get(k)!=v for k,v in stages.items()):
+        from types import SimpleNamespace
+        from .video_archive import pipeline_version
+        allowed = VERSIONS | {'video': pipeline_version(SimpleNamespace(video_model=context.get('model','omni')))}
+        if context.get('model','omni') not in ('omni','internvideo'):
+            raise ValueError('Unknown video model')
+        if not stages or len(stages)>4 or any(allowed.get(k)!=v for k,v in stages.items()):
             raise ValueError('Model versions do not match')
         key = job_key(blob, stages,context)
         with self.lock, self.db:
@@ -124,9 +131,12 @@ class Store:
             self.db.execute('UPDATE blobs SET used=? WHERE id=?',(time.time(),blob))
         return key
 
-    def take(self, session):
+    def take(self, session, search_only=False):
         with self.lock, self.db:
-            row = self.db.execute("SELECT * FROM jobs WHERE session=? AND status='queued' ORDER BY updated LIMIT 1",(session,)).fetchone()
+            condition = " AND stages=?" if search_only else ""
+            args = [session, json.dumps({'embedding': EMBED_VERSION})] if search_only else [session]
+            row = self.db.execute("SELECT * FROM jobs WHERE session=? AND status='queued'"+
+                condition+" ORDER BY updated LIMIT 1",args).fetchone()
             if not row:
                 return None
             self.db.execute("UPDATE jobs SET status='running' WHERE id=?",(row['id'],))

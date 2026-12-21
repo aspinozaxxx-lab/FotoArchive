@@ -18,7 +18,7 @@ class StackMaps:
         self.folder.mkdir(exist_ok=True)
 
     def get(self,options):
-        key = options.get('seconds',2),options.get('versions',True)
+        key = options.get('seconds',2),options.get('versions',True),bool(options.get('visual'))
         if key not in self.maps:
             from .presentation import Presentation
             Presentation(SimpleNamespace(catalog=self.catalog),options).mapping()
@@ -71,7 +71,9 @@ class BrowseViews:
         self.identity = self.control.state('catalog_identity') or str((cfg.data_dir/'catalog.sqlite3').stat().st_ctime_ns)
 
     def current_revision(self, command):
+        opts = command.get('presentation',{})
         return (self.identity, self.control.state('browse_revision'),
+            self.control.state('visual_revision',0) if opts.get('visual') and opts.get('stacks') else None,
             self.control.state('library_revision') if
             any(command.get('filters', {}).get(k) for k in ('place', 'has_gps', 'geo_bounds')) else None)
 
@@ -88,7 +90,13 @@ class BrowseViews:
         # Switching the tab selects a covering index in the display table.
         if options.get('stacks'):
             filters = replace(filters,media_kind='')
-        key = tuple(sorted(asdict(filters).items())) + tuple((k, options.get(k)) for k in ('sort', 'stacks', 'seconds', 'versions'))
+        fields = asdict(filters)
+        if filters.collection_id:
+            row = self.control.db.execute('SELECT revision FROM collections WHERE id=?', (filters.collection_id,)).fetchone()
+            fields['collection_revision'] = row[0] if row else -1
+        else:
+            fields.pop('collection_id')
+        key = tuple(sorted(fields.items())) + tuple((k, options.get(k)) for k in ('sort', 'stacks', 'seconds', 'versions','visual'))
         self.cache_key = key
         self.cache_command = command
         if key in self.views:
@@ -114,8 +122,9 @@ class BrowseViews:
                         session.presentation.attach(self.maps.get(options))
                     finally:
                         self.control.db.set_progress_handler(None,0)
-                    session.media_totals = {row[0]:row[1] for row in catalog.db.execute('''SELECT a.media_kind,count(*)
-                      FROM active_search s CROSS JOIN assets a ON a.id=s.asset_id GROUP BY a.media_kind''')}
+                    from .live_photos import kind_sql
+                    session.media_totals = {row[0]:row[1] for row in catalog.db.execute(f'''SELECT {kind_sql(catalog,'a.')},count(*)
+                      FROM active_search s CROSS JOIN assets a ON a.id=s.asset_id GROUP BY 1''')}
                     session.media_totals[''] = sum(session.media_totals.values())
                 session.presentation.media_kind = requested_media
                 session.total = session.media_totals.get(requested_media,0)
@@ -245,7 +254,7 @@ class BrowseReader:
                         event = dict(type='search_page', id=command['id'], view=command.get('view', 0),
                             **session.page(command.get('offset', 0)), **session.counts())
                         if command.get('layout_until'):
-                            event['layout_geometry'] = session.layout_geometry(command['layout_until'])
+                            event['layout_geometry'],event['layout_ids'] = session.layout_geometry(command['layout_until'], identities=True)
                     event['read_seconds'] = time.perf_counter() - started
                     if not self.obsolete(generation):
                         self.emit(event)

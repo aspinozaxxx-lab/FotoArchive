@@ -56,10 +56,13 @@ class VideoPane(QWidget):
     frameRequested = Signal()
     assetChanged = Signal(dict)
 
+    liveFailed = Signal(object,int)
+
     def __init__(self, cfg, owner=None, backend=None):
         super().__init__(owner)
         self.asset, self.cfg, self.backend = None, cfg, backend
         self.active = False
+        self.generation = 0
         self.pending_seek = None
         self.moments_dialog = None
         layout = QVBoxLayout(self)
@@ -82,6 +85,7 @@ class VideoPane(QWidget):
         self.clock = QLabel()
         controls.addWidget(self.clock)
         frame = QPushButton('Найденный кадр · лица')
+        self.video_controls = (self.toggle,self.slider,self.clock,frame)
         frame.clicked.connect(self.frameRequested)
         controls.addWidget(frame)
         layout.addLayout(controls)
@@ -102,7 +106,20 @@ class VideoPane(QWidget):
 
     def load(self, asset):
         self.stop()
+        self.generation += 1
         self.asset = dict(asset)
+        live = bool(asset.get('live_id'))
+        self.player.setLoops(QMediaPlayer.Infinite if live else 1)
+        self.audio.setMuted(live)
+        for control in self.video_controls:
+            control.setVisible(not live)
+        self.message.setVisible(not live)
+        if live:
+            self.moments_scroller.hide()
+            self.active = True
+            self.player.setSource(QUrl.fromLocalFile(asset['live_path']))
+            self.player.play()
+            return
         moments = asset.get('matched_moments',[])
         self.slider.moments = moments
         self.slider.setRange(0,0)
@@ -138,6 +155,9 @@ class VideoPane(QWidget):
             self.pending_seek = None
 
     def playback_error(self,error,text):
+        if self.active and self.asset.get('live_id'):
+            self.liveFailed.emit(self.asset['live_id'],self.generation)
+            return
         if self.active:
             self.message.setText('Не удалось воспроизвести видео: ' + text)
 

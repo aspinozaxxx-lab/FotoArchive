@@ -1,0 +1,353 @@
+"""HTTPS for one local FotoArchive account. Bind only loopback and the selected LAN IP."""
+import asyncio
+from collections import defaultdict, deque, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from functools import partial
+from ipaddress import ip_address, ip_network
+import json
+import logging
+import os
+from pathlib import Path
+import secrets
+import ssl
+import time
+from urllib.parse import quote
+
+from aiohttp import web
+from argon2 import PasswordHasher
+from argon2.exceptions import VerificationError
+
+from fotoarchive.config import Settings
+from . import CONFIG
+from .library import Library, Files, save_selection, string
+from . import download, people
+from .maps import Maps
+
+PORT = 8743
+STATIC = Path(__file__).parent
+COOKIE = '__Host-fotoarchive'
+IDLE = 3600*8
+MAX_AGE = 86400
+LOG = logging.getLogger('fotoarchive.web')
+HEADERS = {
+    'Cache-Control':'private, no-store', 'X-Content-Type-Options':'nosniff',
+    'Referrer-Policy':'no-referrer', 'X-Frame-Options':'DENY',
+    'Cross-Origin-Resource-Policy':'same-origin',
+    'Permissions-Policy':'camera=(), microphone=(), geolocation=()',
+    'Content-Security-Policy':"default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self' data:; "
+        "worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+}
+
+
+class Sessions:
+    def __init__(self,account,clock=time.monotonic):
+        self.user = account['user']
+        self.phc = account['password_hash']
+        self.clock = clock
+        self.tokens = OrderedDict()
+        self.attempts = defaultdict(deque)
+        self.hasher = PasswordHasher()
+        self.checking = asyncio.Semaphore(2)
+
+    def valid(self,key):
+        pair = self.tokens.get(key)
+        if not pair:
+            return False
+        now = self.clock()
+        started,used = pair
+        if now-used>=IDLE or now-started>=MAX_AGE:
+            del self.tokens[key]
+            return False
+        self.tokens[key] = (started,now)
+        self.tokens.move_to_end(key)
+        return True
+
+    async def login(self,request):
+        data = await body(request)
+        name,pw = data.get('user'),data.get('password')
+        if not isinstance(name,str) or not isinstance(pw,str) or len(name)>100 or len(pw)>512:
+            raise web.HTTPUnauthorized()
+        now = self.clock()
+        for key in list(self.attempts):
+            bucket = self.attempts[key]
+            while bucket and now-bucket[0]>=300:
+                bucket.popleft()
+            if not bucket:
+                del self.attempts[key]
+        for key,limit in [(request.remote,6),('*',30)]:
+            if len(self.attempts[key])>=limit:
+                raise web.HTTPTooManyRequests(headers={'Retry-After':'300'})
+        for key in (request.remote,'*'):
+            self.attempts[key].append(now)
+        async with self.checking:
+            try:
+                ok = await asyncio.to_thread(self.hasher.verify,self.phc,pw)
+            except VerificationError:
+                ok = False
+        if not ok or not secrets.compare_digest(name.encode(),self.user.encode()):
+            raise web.HTTPUnauthorized()
+        for key in (request.remote,'*'):
+            if now in self.attempts[key]:
+                self.attempts[key].remove(now)
+        token = secrets.token_urlsafe(32)
+        self.tokens.pop(request.cookies.get(COOKIE),None)
+        self.tokens[token] = (now,now)
+        while len(self.tokens)>24:
+            self.tokens.popitem(last=False)
+        response = web.json_response({'user':self.user})
+        response.set_cookie(COOKIE,token,secure=True,httponly=True,samesite='Strict',path='/')
+        return response
+
+    async def logout(self,request):
+        self.tokens.pop(request.cookies.get(COOKIE),None)
+        response = web.json_response({'ok':True})
+        response.set_cookie(COOKIE,'',secure=True,httponly=True,samesite='Strict',path='/',max_age=0)
+        return response
+
+
+async def body(request):
+    try:
+        data = json.loads(await request.read())
+    except (ValueError,RecursionError):
+        raise web.HTTPBadRequest()
+    if not isinstance(data,dict):
+        raise web.HTTPBadRequest()
+    return data
+
+
+class MediaResponse(web.FileResponse):
+    def _make_response(self,request,accept_encoding):
+        # aiohttp also looks for .gz/.br siblings. Serve only the catalogued file.
+        return super()._make_response(request,'')
+
+
+def create_app(account,cfg):
+    sessions = Sessions(account)
+    lan = ip_network(account['network'])
+    hosts = {f'{host}:{PORT}' for host in ('localhost','127.0.0.1',account['host'])}
+    public = {'/':'index.html','/app.js':'app.js','/studio.css':'studio.css','/iris.svg':'iris.svg'}
+    public.update({'/people.js':'people.js','/places.js':'places.js'})
+    reader = Library(cfg)
+    ranked = Library(cfg)
+    tree = Library(cfg)
+    files = Files(cfg)
+    maps = Maps(cfg)
+    cartography = ThreadPoolExecutor(5,thread_name_prefix='map')
+    exports = ThreadPoolExecutor(1,thread_name_prefix='zip')
+    transfers = asyncio.Semaphore(2)
+    views = ThreadPoolExecutor(1,thread_name_prefix='browse')
+    navigation = ThreadPoolExecutor(1,thread_name_prefix='navigation')
+    search = ThreadPoolExecutor(1,thread_name_prefix='search')
+    media = ThreadPoolExecutor(4,thread_name_prefix='files')
+    images = ThreadPoolExecutor(2,thread_name_prefix='decode')
+    waiting = asyncio.Semaphore(80)
+
+    @web.middleware
+    async def gate(request,handler):
+        peer = ip_address(request.remote)
+        if not request.secure or (peer not in lan and not peer.is_loopback) or request.host.lower() not in hosts:
+            raise web.HTTPForbidden()
+        if request.method=='POST' and (request.headers.get('Origin')!='https://'+request.host
+                or request.content_type!='application/json' or request.headers.get('X-FotoArchive')!='1'):
+            raise web.HTTPForbidden()
+        if request.path not in public and request.path!='/api/login' and not sessions.valid(request.cookies.get(COOKIE)):
+            raise web.HTTPUnauthorized()
+        if waiting.locked():
+            raise web.HTTPServiceUnavailable()
+        try:
+            async with waiting:
+                return await handler(request)
+        except web.HTTPException:
+            raise
+        except (FileNotFoundError,PermissionError):
+            raise web.HTTPNotFound()
+        except people.PersonChanged:
+            raise web.HTTPConflict()
+        except (ValueError,OverflowError):
+            raise web.HTTPBadRequest()
+        except Exception as exc:
+            LOG.error('Request failed (%s)',type(exc).__name__)
+            raise web.HTTPServiceUnavailable()
+
+    async def headers(request,response):
+        response.headers.update(HEADERS)
+
+    async def static(request):
+        return web.FileResponse(STATIC/public[request.path])
+
+    async def api(request):
+        action = request.match_info['name']
+        loop = asyncio.get_running_loop()
+        pool = views
+        if action=='me':
+            return web.json_response(dict(user=sessions.user))
+        if action=='page':
+            data = await body(request)
+            if any(data.get(k) for k in ('q','similar','people','examples')):
+                pool = search
+            fn = partial((ranked if pool is search else reader).page,data)
+        elif action=='person':
+            pool = navigation
+            pid = string(await body(request),'id',64)
+            fn = lambda: people.person(tree.open(),pid)
+        elif action=='suggestions':
+            pool = search
+            fn = partial(ranked.suggestions,await body(request))
+        elif action=='save-person':
+            pool = navigation
+            fn = partial(people.save_person,cfg,await body(request))
+        elif action=='navigation':
+            if not warming:
+                warming.append(loop.run_in_executor(search,ranked.warm_search))
+            pool = navigation
+            fn = tree.navigation
+        elif action=='counts':
+            pool = navigation
+            fn = partial(tree.counts,await body(request))
+        elif action=='status':
+            fn = reader.status
+        elif action=='collect':
+            fn = partial(save_selection,cfg,await body(request))
+        else:
+            raise web.HTTPNotFound()
+        result = await loop.run_in_executor(pool,fn)
+        return web.json_response(result)
+
+    async def download_collection(request):
+        if transfers.locked():
+            raise web.HTTPTooManyRequests()
+        loop = asyncio.get_running_loop()
+        async with transfers:
+            cid,mode = request.match_info['cid'],request.match_info['mode']
+            title,assets = await loop.run_in_executor(exports,download.members,cfg,cid,mode)
+            response = web.StreamResponse(headers={'Content-Type':'application/zip',
+                    'Content-Disposition':"attachment; filename*=UTF-8''"+quote(title)})
+            await response.prepare(request)
+            stream = download.chunks(cfg,assets,mode)
+            try:
+                while part:=await loop.run_in_executor(exports,next,stream,None):
+                    await response.write(part)
+                await response.write_eof()
+            except (ConnectionResetError,BrokenPipeError):
+                pass
+            finally:
+                await loop.run_in_executor(exports,stream.close)
+            return response
+
+    async def map_resource(request):
+        name = request.match_info['name']
+        data,kind = await asyncio.get_running_loop().run_in_executor(cartography,maps.read,name)
+        return web.Response(body=data,content_type=kind)
+
+    async def portrait(request):
+        if request.path.startswith('/face-frame/'):
+            path = await asyncio.get_running_loop().run_in_executor(images,files.frame,request.match_info['face'])
+            return MediaResponse(path,headers={'Content-Type':'image/jpeg'})
+        path = await asyncio.get_running_loop().run_in_executor(media,files.portrait,request.match_info['face'])
+        return MediaResponse(path,headers={'Content-Type':'image/webp'})
+
+    async def serve(request):
+        args = request.match_info
+        kind = args['kind']
+        pool = images if kind in ('preview','live','hover') else media
+        asset_id,version = int(args['id']),int(args['version'])
+        result = await asyncio.get_running_loop().run_in_executor(pool,files.get,kind,asset_id,version)
+        if kind=='details':
+            return web.json_response(result)
+        # Read exactly the validated file, never a sibling with a precompressed suffix.
+        if kind=='original':
+            extra = {'Content-Type':'application/octet-stream',
+                     'Content-Disposition':"attachment; filename*=UTF-8''"+quote(result.name)}
+        elif kind in ('video','live','hover'):
+            extra = {'Content-Type':{'.mp4':'video/mp4','.m4v':'video/mp4','.mov':'video/mp4',
+                     '.webm':'video/webm','.mkv':'video/x-matroska','.avi':'video/x-msvideo'}.get(
+                     result.suffix.lower(),'application/octet-stream')}
+        else:
+            extra = {'Content-Type':{'.jpg':'image/jpeg','.webp':'image/webp','.png':'image/png'}[result.suffix.lower()]}
+        return MediaResponse(result,headers=extra)
+
+    warming = []
+
+    async def lifecycle(app):
+        loop = asyncio.get_running_loop()
+        warm = loop.run_in_executor(views,reader.page,{})
+        yield
+        await asyncio.gather(warm,*warming,return_exceptions=True)
+        await loop.run_in_executor(views,reader.close)
+        await loop.run_in_executor(navigation,tree.close)
+        await loop.run_in_executor(search,ranked.close)
+        maps.close()
+        for pool in (views,media,images,search,navigation,cartography,exports):
+            pool.shutdown(cancel_futures=True)
+
+    app = web.Application(client_max_size=65536,middlewares=[gate])
+    app.on_response_prepare.append(headers)
+    app.cleanup_ctx.append(lifecycle)
+    for route in public:
+        app.router.add_get(route,static)
+    app.router.add_post('/api/login',sessions.login)
+    app.router.add_post('/api/logout',sessions.logout)
+    app.router.add_get('/api/{name:me|status|navigation}',api)
+    app.router.add_post('/api/{name:page|collect|counts|person|save-person|suggestions}',api)
+    app.router.add_get(r'/media/{kind:thumb|preview|details|original|video|live|hover}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
+    app.router.add_get(r'/portrait/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
+    app.router.add_get(r'/face-frame/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
+    app.router.add_get(r'/map/{name:.+}',map_resource)
+    app.router.add_get(r'/download/{cid:[a-f0-9]{32}}/{mode:original|jpeg}.zip',download_collection)
+    return app
+
+
+def context(folder):
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(folder/'server.pem',folder/'key.pem')
+    return ctx
+
+
+async def listen(account,cfg):
+    """Wait for a local, access-controlled stop signal, never an HTTP command."""
+    app = create_app(account,cfg)
+    runner = web.AppRunner(app,access_log=None,handler_cancellation=True,keepalive_timeout=20)
+    await runner.setup()
+    pid = CONFIG/'server.pid'
+    signal = CONFIG/'stop'
+    try:
+        tls = context(CONFIG)
+        for host in ('127.0.0.1',account['host']):
+            await web.TCPSite(runner,host,PORT,ssl_context=tls).start()
+        signal.unlink(missing_ok=True)
+        pid.write_text(str(os.getpid()),'ascii')
+        while not signal.exists():
+            await asyncio.sleep(.8)
+    finally:
+        await runner.cleanup()
+        if pid.exists() and pid.read_text('ascii')==str(os.getpid()):
+            pid.unlink(missing_ok=True)
+            signal.unlink(missing_ok=True)
+
+
+def main():
+    import socket
+    from logging.handlers import RotatingFileHandler
+    logging.basicConfig(level=logging.WARNING,handlers=[RotatingFileHandler(
+        CONFIG/'service.log',maxBytes=200000,backupCount=1,encoding='utf8')])
+    logging.getLogger('aiohttp.server').disabled = True
+    account = json.loads((CONFIG/'account.json').read_text('utf8'))
+    cfg = Settings.load()
+    # Windows can start the shortcut before Ethernet has acquired its lease.
+    for attempt in range(90):
+        try:
+            with socket.socket() as check:
+                check.bind((account['host'],0))
+            break
+        except OSError:
+            time.sleep(2)
+    try:
+        asyncio.run(listen(account,cfg))
+    except Exception as exc:
+        LOG.error('Startup failed (%s)',type(exc).__name__)
+        raise
+
+
+if __name__=='__main__':
+    main()

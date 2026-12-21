@@ -1,6 +1,6 @@
 """Small catalogue UI records and bounded reads independent of GPU work."""
 from collections import OrderedDict, deque
-from dataclasses import replace
+from .navigation import navigation_counts
 import json
 import math
 import sqlite3
@@ -9,6 +9,8 @@ from uuid import uuid4
 
 
 def initialize_library(db):
+    from .collections_store import initialize
+    initialize(db)
     columns = {row[1] for row in db.execute('PRAGMA table_info(assets)')}
     for name, definition in [('user_place', "TEXT NOT NULL DEFAULT ''"),
                              ('user_latitude', 'REAL'), ('user_longitude', 'REAL')]:
@@ -16,8 +18,15 @@ def initialize_library(db):
             db.execute(f'ALTER TABLE assets ADD COLUMN {name} {definition}')
     db.executescript('''
       CREATE INDEX IF NOT EXISTS assets_stack_input ON assets(present,metadata_ready,media_kind,folder,camera,captured_at,id);
+      CREATE INDEX IF NOT EXISTS assets_geo_view ON assets(coalesce(user_latitude,latitude),
+        coalesce(user_longitude,longitude),folder,captured_at,media_kind,version)
+        WHERE present=1 AND metadata_ready=1 AND coalesce(user_latitude,latitude) IS NOT NULL
+          AND coalesce(user_longitude,longitude) IS NOT NULL;
       CREATE TABLE IF NOT EXISTS people(id TEXT PRIMARY KEY,name TEXT NOT NULL,
         examples TEXT NOT NULL,rejected TEXT NOT NULL,cover TEXT);
+      CREATE TABLE IF NOT EXISTS person_templates(person_id TEXT NOT NULL REFERENCES people(id) ON DELETE CASCADE,
+        face_id TEXT NOT NULL,vector BLOB NOT NULL,model_version TEXT NOT NULL,
+        PRIMARY KEY(person_id,face_id));
       CREATE TABLE IF NOT EXISTS stack_exclusions(asset_id INTEGER PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS stack_covers(stack_key TEXT PRIMARY KEY,asset_id INTEGER NOT NULL);
       INSERT OR IGNORE INTO app_state VALUES('library_revision','0');
@@ -25,6 +34,11 @@ def initialize_library(db):
         UPDATE app_state SET value=CAST(value AS INTEGER)+1 WHERE key='library_revision';
       END;
     ''')
+    # Keep the user-approved template independent of mutable video detections.
+    # There are at most 128 examples per person; this is not an archive scan.
+    db.execute('''INSERT OR IGNORE INTO person_templates
+        SELECT p.id,f.id,f.vector,f.model_version FROM people p JOIN json_each(p.examples) e
+        JOIN faces f ON f.id=e.value''')
     db.commit()
 
 
@@ -58,8 +72,20 @@ class Library:
             cover = examples[0]
         from contextlib import nullcontext
         with self.db if commit else nullcontext():
-            self.db.execute('INSERT OR REPLACE INTO people VALUES(?,?,?,?,?)',
+            templates=[]
+            from .config import FACE_VERSION
+            for face_id in examples:
+                old=self.db.execute('SELECT vector,model_version FROM person_templates WHERE face_id=? ORDER BY person_id=? DESC LIMIT 1',
+                    (face_id,key)).fetchone()
+                vector=self.catalog.face_vector(face_id) if old is None else None
+                if old:
+                    templates.append((key,face_id,old['vector'],old['model_version']))
+                elif vector is not None:
+                    templates.append((key,face_id,vector.tobytes(),FACE_VERSION))
+            self.db.execute('INSERT INTO people VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,examples=excluded.examples,rejected=excluded.rejected,cover=excluded.cover',
                             (key, name, json.dumps(examples), json.dumps(rejected), cover))
+            self.db.execute('DELETE FROM person_templates WHERE person_id=? AND face_id NOT IN ('+','.join('?' for _ in examples)+')',[key,*examples])
+            self.db.executemany('INSERT OR IGNORE INTO person_templates VALUES(?,?,?,?)',templates)
         return key
 
     def merge_people(self, ids):
@@ -87,22 +113,12 @@ class Library:
         return key
 
     def navigation(self, filters):
-        from .catalog import Filters
-        # Folder totals describe sources; date density and media counters reflect
-        # the ordinary filters but not the selected media tab/date handles.
-        folders = [dict(row) for row in self.db.execute('''SELECT folder,count(*) count FROM assets
-            WHERE present=1 AND metadata_ready=1 GROUP BY folder ORDER BY folder''')]
-        base = replace(filters, media_kind='', date_from='', date_to='', unknown_date=False)
-        where, params = base.expression()
-        dates = [dict(row) for row in self.db.execute(f'''SELECT substr(captured_at,1,7) month,count(*) count
-            FROM assets WHERE {where} GROUP BY month ORDER BY month''', params)]
-        where, params = replace(filters, media_kind='').expression()
-        media = {row[0]: row[1] for row in self.db.execute(
-            f'SELECT media_kind,count(*) FROM assets WHERE {where} GROUP BY media_kind', params)}
-        return dict(folders=folders, dates=dates, media=media, people=self.people())
+        return navigation_counts(self.catalog,filters) | dict(people=self.people())
 
-    def places(self, filters, viewport='', step=5, asset_sql=''):
-        where, params = filters.expression()
+    def places(self, filters, viewport='', step=5, asset_sql='', labels=True):
+        from .live_photos import display_sql
+        source = filters.asset_source(self.db)
+        where, params = display_sql(self.catalog,filters)
         if asset_sql:
             where += ' AND id IN ('+asset_sql+')'
         labels_where,labels_params = where,list(params)
@@ -117,14 +133,16 @@ class Library:
         points = [dict(row) for row in self.db.execute(f'''SELECT avg({lat}) latitude,avg({lon}) longitude,
             count(*) count,sum(user_latitude IS NOT NULL) manual_count,
             sum(user_latitude IS NULL) metadata_count,min(id) asset_id,CAST(({lat}+90)/{step} AS INTEGER)*{step}-90 south,
-            CAST(({lon}+180)/{step} AS INTEGER)*{step}-180 west FROM assets
+            CAST(({lon}+180)/{step} AS INTEGER)*{step}-180 west FROM {source}
             WHERE {where} AND {lat} IS NOT NULL AND {lon} IS NOT NULL
             GROUP BY CAST(({lat}+90)/{step} AS INTEGER),CAST(({lon}+180)/{step} AS INTEGER) LIMIT 4096''', params)]
         for point in points:
             point.update(north=min(90,point['south']+step),east=min(180,point['west']+step))
+        if not labels:
+            return dict(points=points,places=[])
         labels = [dict(row) for row in self.db.execute(f'''SELECT
             CASE WHEN user_place<>'' THEN user_place ELSE geo_text END place,count(*) count
-            FROM assets WHERE {labels_where} AND (geo_text<>'' OR user_place<>'') GROUP BY place ORDER BY count DESC LIMIT 500''', labels_params)]
+            FROM {source} WHERE {labels_where} AND (geo_text<>'' OR user_place<>'') GROUP BY place ORDER BY count DESC LIMIT 500''', labels_params)]
         return dict(points=points, places=labels)
 
     def storyboard(self, asset_id, version):
@@ -153,7 +171,22 @@ class Library:
         from .catalog import Filters
         action = command['action'].removeprefix('library_')
         payload = {}
-        if action == 'navigation':
+        if action in ('collections', 'collection_edit', 'trash_list'):
+            from .collections_store import library_command
+            payload = library_command(self.catalog, action, command)
+        elif action == 'pick_page':
+            from .live_photos import decorate, display_sql
+            cid = command['collection_id']
+            where,params = display_sql(self.catalog,Filters(collection_id=cid))
+            rows = self.db.execute(f'''SELECT a.* FROM collection_items i
+                JOIN assets a ON a.id=i.asset_id WHERE i.collection_id=? AND {where}
+                ORDER BY i.rowid DESC LIMIT 8 OFFSET ?''',(cid,*params,max(0,int(command.get('offset',0)))))
+            items = [dict(r) for r in rows]
+            decorate(self.catalog,items)
+            payload = dict(items=items, member=bool(self.db.execute(
+                'SELECT 1 FROM collection_items WHERE collection_id=? AND asset_id=?',
+                (cid,command.get('asset_id'))).fetchone()))
+        elif action == 'navigation':
             payload = self.navigation(Filters(**command.get('filters', {})))
         elif action == 'places':
             payload = self.places(Filters(**command.get('filters', {})),command.get('viewport',''),command.get('step',5))
@@ -180,6 +213,9 @@ class Library:
             with self.db:
                 self.db.execute('INSERT OR IGNORE INTO stack_exclusions VALUES(?)', (command['asset_id'],))
                 self.db.execute("UPDATE app_state SET value=CAST(value AS INTEGER)+1 WHERE key='browse_revision'")
+        if action in ('save_person','merge_people','split_person','delete_person'):
+            from uuid import uuid4
+            self.catalog.set_state('video_people_revision', uuid4().hex)
         return dict(type=command['action'], serial=command.get('serial'), **payload)
 
 
@@ -199,7 +235,7 @@ class LibraryReader:
 
     def send(self, command):
         with self.condition:
-            if command['action'] in ('library_navigation', 'library_places', 'library_storyboard'):
+            if command['action'] in ('library_navigation', 'library_places', 'library_storyboard','library_pick_page'):
                 self.reads[command['action']] = command
             elif len(self.writes) < 64:
                 self.writes.append(command)
@@ -231,6 +267,7 @@ class LibraryReader:
                         catalog.db.close()
                         catalog.db = sqlite3.connect(self.cfg.data_dir / 'catalog.sqlite3', timeout=3)
                         catalog.db.row_factory = sqlite3.Row
+                        catalog.db.execute('PRAGMA foreign_keys=ON')
                         catalog.db.create_function('lower', 1, lambda s: s.casefold() if s else '', deterministic=True)
                         from .media_units import MediaUnits
                         catalog.media_units = MediaUnits(catalog, initialize=False)

@@ -1,9 +1,10 @@
 """Photo-first cells: no permanent filenames or dates; bounded hover previews."""
-from PySide6.QtCore import QEvent, QRect, QRectF, QPoint, QSize, Qt, QTimer, Signal, QVariantAnimation, QEasingCurve
+from PySide6.QtCore import QEvent, QRect, QRectF, QPoint, QSize, Qt, QTimer, QThreadPool, Signal, QVariantAnimation, QEasingCurve
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QLabel, QStyle, QStyledItemDelegate, QStyleOptionViewItem, QWidget
 from .gallery import PhotoModel
 from .smooth_scroll import PhotoGallery
+from .mosaic import MosaicView
 from .video import timestamp_text
 
 
@@ -74,7 +75,7 @@ class PhotoDelegate(QStyledItemDelegate):
         selected = bool(option.state & QStyle.State_Selected)
         dark = option.palette.window().color().lightness() < 128
         outline = QPainterPath()
-        outline.addRoundedRect(QRectF(rect), 4, 4)
+        outline.addRoundedRect(QRectF(rect), 7, 7)
         p.fillPath(outline, QColor('#25292c' if dark else '#e0e3e4'))
         pixmap = index.data(PhotoModel.PixmapRole)
         if pixmap:
@@ -84,15 +85,21 @@ class PhotoDelegate(QStyledItemDelegate):
             p.drawPixmap(rect.x()+(rect.width()-scaled.width())//2,rect.y()+(rect.height()-scaled.height())//2,scaled)
             p.restore()
         if selected:
-            p.setPen(QPen(QColor('#159e8f'),3))
+            accent = option.palette.highlight().color()
+            p.setPen(QPen(accent,2))
             p.setBrush(Qt.NoBrush)
-            p.drawRoundedRect(rect.adjusted(1,1,-1,-1), 4, 4)
-            p.fillRect(QRect(rect.right()-27,rect.top()+5,22,22),QColor('#147f72'))
-            p.setPen(Qt.white)
-            p.drawText(QRect(rect.right()-27,rect.top()+5,22,22),Qt.AlignCenter,'✓')
+            p.drawRoundedRect(rect,7,7)
+            check = QRect(rect.right()-28,rect.top()+7,21,21)
+            p.setPen(Qt.NoPen)
+            p.setBrush(accent)
+            p.drawEllipse(check)
+            p.setPen(QPen(option.palette.highlightedText().color(),2,Qt.SolidLine,Qt.RoundCap))
+            x,y = check.center().x(),check.center().y()
+            p.drawLine(x-5,y,x-2,y+3)
+            p.drawLine(x-2,y+3,x+5,y-4)
         if asset.get('stack_count',0) > 1:
             badge = self.badge(rect,asset,option.fontMetrics)
-            p.setBrush(QColor(74,88,96,205))
+            p.setBrush(QColor(20,25,36,212))
             p.setPen(Qt.NoPen)
             p.drawRoundedRect(badge,4,4)
             from .icons import draw_symbol
@@ -100,7 +107,25 @@ class PhotoDelegate(QStyledItemDelegate):
                         QRectF(badge.left()+6,badge.center().y()-6,12,12),QColor('white'))
             p.setPen(Qt.white)
             p.drawText(badge.adjusted(22,0,-6,0),Qt.AlignVCenter|Qt.AlignLeft,str(asset['stack_count']))
-        if asset.get('media_kind') == 'video':
+        if asset.get('live_id'):
+            badge = QRect(rect.left()+6,rect.bottom()-25,54,20)
+            p.setPen(Qt.NoPen)
+            p.setBrush(QColor(13,20,30,195))
+            p.drawRoundedRect(badge,6,6)
+            p.setBrush(Qt.NoBrush)
+            center = QPoint(badge.x()+11,badge.y()+10)
+            p.setPen(QPen(Qt.white,1,Qt.DotLine))
+            p.drawEllipse(center,7,7)
+            p.setPen(QPen(Qt.white,1))
+            p.drawEllipse(center,4,4)
+            p.setBrush(Qt.white)
+            p.drawEllipse(center,1,1)
+            font = p.font()
+            font.setPixelSize(10)
+            font.setBold(True)
+            p.setFont(font)
+            p.drawText(badge.adjusted(20,0,-3,0),Qt.AlignCenter,'LIVE')
+        elif asset.get('media_kind') == 'video':
             badge = QRect(rect.left()+7,rect.bottom()-28,100,22)
             p.fillRect(badge,QColor(20,30,34,210))
             p.setPen(Qt.white)
@@ -201,7 +226,7 @@ class StackMotion(QWidget):
             p.drawPixmap(rect.toRect(), pixmap)
 
 
-class CanvasGallery(PhotoGallery):
+class CanvasGallery(MosaicView,PhotoGallery):
     zoomRequested = Signal(int)
     hoverVideo = Signal(dict)
 
@@ -209,6 +234,13 @@ class CanvasGallery(PhotoGallery):
         super().__init__(parent)
         self.setMouseTracking(True)
         self.hover_asset = None
+        self.hover_row = -1
+        self.live_task = None
+        self.live_pool = QThreadPool(self)
+        self.live_pool.setMaxThreadCount(1)
+        self.live_clock = QTimer(self)
+        self.live_clock.setTimerType(Qt.PreciseTimer)
+        self.live_clock.timeout.connect(self.advance_live)
         self.frames = []
         self.frame_number = 0
         self.stack_motion = None
@@ -225,19 +257,19 @@ class CanvasGallery(PhotoGallery):
         self.verticalScrollBar().sliderPressed.connect(self.cancel_reflow)
         self.hover_delay = QTimer(self)
         self.hover_delay.setSingleShot(True)
-        self.hover_delay.timeout.connect(lambda: self.hoverVideo.emit(self.hover_asset) if self.hover_asset else None)
+        self.hover_delay.timeout.connect(self.start_hover)
         self.hover_clock = QTimer(self)
         self.hover_clock.setInterval(650)
         self.hover_clock.timeout.connect(self.advance_hover)
 
     def wheelEvent(self, event):
         self.stop_stack_transition()
+        self.stop_hover()
         if event.modifiers() & Qt.ControlModifier:
             self.zoomRequested.emit(16 if event.angleDelta().y()>0 else -16)
             event.accept()
             return
         self.cancel_reflow()
-        self.stop_hover()
         super().wheelEvent(event)
 
     def visible_cells(self, require_ready=False, snapshot=None):
@@ -289,12 +321,15 @@ class CanvasGallery(PhotoGallery):
             self.stack_motion = None
 
     def resizeEvent(self, event):
+        self.stop_hover()
         self.preserve_view_position()
         self.stop_stack_transition()
         super().resizeEvent(event)
         self.schedule_reflow()
 
     def event(self,event):
+        if event.type() in (QEvent.Hide,QEvent.WindowDeactivate) and hasattr(self,'hover_delay'):
+            self.stop_hover()
         changing = event.type() in (QEvent.ScreenChangeInternal,QEvent.DevicePixelRatioChange,
                                    QEvent.FontChange,QEvent.StyleChange)
         if changing and hasattr(self,'_reflow_timer'):
@@ -307,10 +342,18 @@ class CanvasGallery(PhotoGallery):
     def setModel(self,model):
         previous = self.model()
         if previous is not None:
+            self.stop_hover()
+            previous.modelAboutToBeReset.disconnect(self.stop_hover)
             previous.modelAboutToBeReset.disconnect(self.cancel_reflow)
         super().setModel(model)
         if model is not None:
+            model.modelAboutToBeReset.connect(self.stop_hover)
             model.modelAboutToBeReset.connect(self.cancel_reflow)
+
+    def selectionChanged(self,selected,deselected):
+        super().selectionChanged(selected,deselected)
+        if self.mosaic:
+            self.viewport().update()
 
     def remember_view_position(self):
         if self._reflow_anchor or not self.model() or not self.model().rowCount():
@@ -369,6 +412,8 @@ class CanvasGallery(PhotoGallery):
         self._reflow_anchor = self._view_anchor = None
 
     def scrollContentsBy(self,dx,dy):
+        if (dx or dy) and getattr(self,'hover_asset',None):
+            self.stop_hover()
         super().scrollContentsBy(dx,dy)
         if hasattr(self,'_reflow_anchor') and not self._restoring_layout:
             self.remember_view_position()
@@ -390,23 +435,60 @@ class CanvasGallery(PhotoGallery):
         self.stop_stack_transition()
         super().mousePressEvent(event)
 
+    def start_hover(self):
+        asset = self.hover_asset
+        if not asset or not self.isVisible():
+            return
+        if asset.get('live_id') and asset.get('live_path'):
+            from .live_hover import LiveHover
+            rect = self.visualRect(self.model().index(self.hover_row))
+            self.live_task = LiveHover(asset['live_path'],max(rect.width(),rect.height()))
+            self.live_pool.start(self.live_task)
+            self.live_clock.start(16)
+        elif asset.get('media_kind') == 'video':
+            self.hoverVideo.emit(asset)
+
+    def advance_live(self):
+        task = self.live_task
+        if not task or task.finished.is_set():
+            self.stop_hover()
+        elif task.latest:
+            index = self.model().index(self.hover_row)
+            if (index.data(PhotoModel.AssetRole) or {}).get('live_id') != self.hover_asset['live_id']:
+                self.stop_hover()
+                return
+            self.model().live_frame = (self.hover_asset['live_id'],QPixmap.fromImage(task.latest.popleft()))
+            self.viewport().update(self.visualRect(index))
+
     def stop_hover(self):
+        if not self.hover_asset:
+            return
         self.hover_delay.stop()
         self.hover_clock.stop()
+        if self.live_task:
+            self.live_task.cancel.set()
+            self.live_clock.stop()
+            self.live_pool.clear()
+            self.live_task = None
         self.hover_asset = None
         if self.model():
+            self.model().live_frame = None
             self.model().hover_thumbnail = None
-        self.viewport().update()
+            self.viewport().update(self.visualRect(self.model().index(self.hover_row)))
+        self.hover_row = -1
 
     def mouseMoveEvent(self, event):
         super().mouseMoveEvent(event)
+        if self._animation.isActive() or self.stack_motion and self.stack_motion.isVisible():
+            return
         index = self.indexAt(event.position().toPoint())
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         if (asset or {}).get('id') != (self.hover_asset or {}).get('id'):
             self.stop_hover()
-            if asset and asset.get('media_kind') == 'video':
+            if asset and (asset.get('live_id') or asset.get('media_kind') == 'video') and not event.buttons():
                 self.hover_asset = asset
-                self.hover_delay.start(450)
+                self.hover_row = index.row()
+                self.hover_delay.start(170 if asset.get('live_id') else 450)
 
     def leaveEvent(self, event):
         self.stop_hover()
@@ -419,7 +501,7 @@ class CanvasGallery(PhotoGallery):
         super().keyPressEvent(event)
 
     def set_storyboard(self, event):
-        if self.hover_asset and event['asset_id'] == self.hover_asset['id'] and event['version'] == self.hover_asset['version']:
+        if self.hover_asset and not self.hover_asset.get('live_id') and event['asset_id'] == self.hover_asset['id'] and event['version'] == self.hover_asset['version']:
             self.frames = event['frames']
             self.frame_number = 0
             if self.frames:
@@ -431,4 +513,4 @@ class CanvasGallery(PhotoGallery):
             frame = self.frames[self.frame_number % len(self.frames)]
             self.frame_number += 1
             self.model().hover_thumbnail = (self.hover_asset['id'],frame['thumbnail'])
-            self.viewport().update()
+            self.viewport().update(self.visualRect(self.model().index(self.hover_row)))

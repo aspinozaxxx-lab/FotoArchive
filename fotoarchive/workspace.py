@@ -5,15 +5,17 @@ import calendar
 import json
 from collections import OrderedDict
 from PySide6.QtCore import QByteArray, QPoint, Qt, QTimer
-from PySide6.QtGui import QAction, QIcon, QKeySequence, QPalette, QColor, QShortcut
+from PySide6.QtGui import QAction, QIcon, QKeySequence, QShortcut
 from PySide6.QtWidgets import (QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QHBoxLayout,
     QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMenu, QPushButton, QSlider,
-    QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView)
+    QTabWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget, QAbstractItemView, QHeaderView)
 from .canvas import ElideLabel
 from .gallery import PhotoModel
+from .collection_ui import CollectionActions
+from .studio import Studio
 
 
-class Workspace:
+class Workspace(Studio,CollectionActions):
     def workspace_init(self):
         self.people_records = []
         self.selected_people = []
@@ -45,6 +47,21 @@ class Workspace:
         self.navigation_timer.timeout.connect(self.request_navigation)
 
     def install_workspace(self):
+        from .culling import Culling
+        self.culling = Culling(self)
+        self.mode_pages.addWidget(self.culling)
+        self.mode_layouts = [self.preferences.values.get('studio_layout',3),
+                             self.preferences.values.get('table_layout',3)]
+        self.mode_sidebars = [self.preferences.values.get('sidebar',True),
+                              self.preferences.values.get('table_sidebar',False),False]
+        self.active_view = 0
+        self.view_mode.currentIndexChanged.connect(self.change_view)
+        menu = QMenu(self.layout_button)
+        for i in range(self.layout_combo.count()):
+            action = menu.addAction(self.layout_combo.itemText(i),lambda checked=False,n=i:self.layout_combo.setCurrentIndex(n))
+            action.setCheckable(True)
+        self.layout_button.setMenu(menu)
+        self.pin_details.toggled.connect(self.pin_information)
         # Keep the established filter widgets as the single source of their values.
         self.folder_combo.hide()
         self.media_combo.hide()
@@ -57,9 +74,7 @@ class Workspace:
         self.subfolders = QCheckBox('Включая подпапки')
         self.subfolders.setChecked(True)
         self.subfolders.toggled.connect(self.queue_filter)
-        self.sidebar_layout.insertWidget(1,self.subfolders)
         self.navigation_tabs = QTabWidget()
-        self.sidebar_layout.insertWidget(1,self.navigation_tabs,2)
         folder_page = QWidget()
         folder_layout = QVBoxLayout(folder_page)
         folder_layout.setContentsMargins(0,5,0,0)
@@ -72,6 +87,13 @@ class Workspace:
         self.folder_find.textChanged.connect(lambda:self.folder_filter_timer.start())
         folder_layout.addWidget(self.folder_find)
         self.folder_tree = QTreeWidget()
+        self.folder_tree.setColumnCount(2)
+        self.folder_tree.setIndentation(14)
+        self.folder_tree.header().setStretchLastSection(False)
+        self.folder_tree.header().setMinimumSectionSize(12)
+        self.folder_tree.header().setSectionResizeMode(0,QHeaderView.Stretch)
+        self.folder_tree.header().setSectionResizeMode(1,QHeaderView.Fixed)
+        self.folder_tree.setColumnWidth(1,61)
         self.folder_tree.setHeaderHidden(True)
         self.folder_tree.setUniformRowHeights(True)
         self.folder_tree.itemClicked.connect(self.choose_folder)
@@ -113,31 +135,32 @@ class Workspace:
         button.clicked.connect(lambda: self.map_toggle.setChecked(True))
         places_layout.addWidget(button)
         self.navigation_tabs.addTab(places_page,'Места')
+        self.install_rail(folder_layout)
         self.navigation_tabs.currentChanged.connect(lambda index: self.request_map() if index==2 else None)
         # A single settings menu replaces permanent maintenance controls.
         menu = QMenu(self)
         menu.setToolTipsVisible(True)
         for label, callback in [('Добавить папки…',self.add_folder),('Проверить обновления',self.check_updates),
+                                ('Точные дубликаты…',self.show_duplicates),
                                 ('Поворот фото…',self.orientation_dialog),('Модели…',self.models_dialog)]:
             action = menu.addAction(label,callback)
             if label == 'Проверить обновления':
                 action.setToolTip(self.check_updates_button.toolTip())
         menu.addSeparator()
-        themes = menu.addMenu('Оформление')
-        for label,key in [('Как в Windows','system'),('Светлое','light'),('Тёмное','dark')]:
-            themes.addAction(label,lambda key=key:self.apply_theme(key))
+        self.studio_menu(menu)
         stacks = menu.addMenu('Стопки')
         stacks.addAction('Интервал серии…',self.configure_stacks)
         stacks.addAction('Свернуть все',lambda:self.set_expanded_stacks(set()))
         self.library_menu.setMenu(menu)
         self.gallery.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.install_selection()
         self.gallery.customContextMenuRequested.connect(self.gallery_menu)
         self.gallery.zoomRequested.connect(lambda delta:self.thumbnail_size.setValue(self.thumbnail_size.value()+delta))
         self.gallery.hoverVideo.connect(lambda asset:self.backend.send(action='library_storyboard',asset_id=asset['id'],version=asset['version']))
         self.delegate.stackToggled.connect(self.toggle_stack)
         self.delegate.momentOpened.connect(self.open_video_moment)
         self.gallery.verticalScrollBar().valueChanged.connect(self.workspace_scrolled)
-        self.model.assetsReady.connect(lambda *_:self.update_month_header())
+        self.model.assetsReady.connect(self.update_month_header)
         self.face_save_button = QPushButton('Сохранить человека…')
         self.face_save_button.clicked.connect(self.save_person)
         self.face_panel.layout().itemAt(0).layout().insertWidget(1,self.face_save_button)
@@ -166,13 +189,16 @@ class Workspace:
         self.map_delay = QTimer(self)
         self.map_delay.setSingleShot(True)
         self.map_delay.setInterval(180)
-        self.map_delay.timeout.connect(self.request_map)
-        self.map_widget.viewportChanged.connect(lambda:self.map_delay.start())
+        self.map_delay.timeout.connect(self.map_settled)
+        self.map_widget.viewportChanged.connect(self.queue_map)
         state = self.preferences.values.get('browser_state',{})
         self.set_workspace_state(state)
+        # Both controls emit resize_thumbnails, which writes back the active layout.
+        # Restore the layout first so a non-default edge cannot replace it with 0.
+        self.layout_combo.setCurrentIndex(int(self.mode_layouts[0]))
         self.thumbnail_size.setValue(int(self.preferences.values.get('thumbnail_size',220)))
-        self.layout_combo.setCurrentIndex(int(self.preferences.values.get('layout_mode',0)))
         self.sidebar_toggle.setChecked(self.preferences.values.get('sidebar',True))
+        self.pin_details.setChecked(self.preferences.values.get('pin_details',True))
         self.details_toggle.setChecked(self.preferences.values.get('details',False))
         self.sidebar.setVisible(self.sidebar_toggle.isChecked())
         self.details_panel.setVisible(self.details_toggle.isChecked())
@@ -181,10 +207,11 @@ class Workspace:
         geometry = self.preferences.values.get('window_geometry')
         if geometry:
             self.restoreGeometry(QByteArray.fromHex(geometry.encode()))
-        self.apply_theme(self.preferences.values.get('theme','system'),save=False)
+        self.apply_theme()
         if self.preferences.values.get('splitter_sizes'):
             self.splitter.setSizes(self.preferences.values['splitter_sizes'])
         self.resize_thumbnails()
+        self.view_mode.setCurrentIndex(max(0,min(2,int(self.preferences.values.get('view_mode',0)))))
         self._restoring_controls = False
         self.refresh_chips()
         self._view_state = self.workspace_state()
@@ -197,11 +224,19 @@ class Workspace:
             self.auto_filter.start()
 
     def presentation_options(self):
-        return dict(stacks=self.stacks_check.isChecked(),seconds=int(self.preferences.values.get('stack_seconds',2)),
+        visual = self.preferences.values.get('stack_visual',True)
+        return dict(stacks=self.stacks_check.isChecked(),visual=visual,
+                    seconds=int(self.preferences.values.get('stack_visual_seconds',5) if visual
+                                else self.preferences.values.get('stack_seconds',2)),
                     versions=self.preferences.values.get('stack_versions',True),expanded=sorted(self.expanded_stacks),
                     sort=self.sort_combo.currentData() or 'newest')
 
     def capture_anchor(self):
+        if self.active_view==2:
+            index = self.gallery.currentIndex()
+            if index.isValid() and (item := self.model.asset(index.row())):
+                return dict(asset_id=item['id'],selected_id=item['id'],row=index.row(),
+                            offset_y=0,loaded_count=self.model.rowCount())
         index = self.gallery.indexAt(QPoint(12,12))
         if not index.isValid():
             index = self.gallery.currentIndex()
@@ -223,6 +258,7 @@ class Workspace:
         from PySide6.QtCore import QDate
         self._restoring_controls = True
         filters = state.get('filters',{})
+        self.collection_id = filters.get('collection_id','')
         for field,combo in [('folder',self.folder_combo),('media_kind',self.media_combo),('camera',self.camera_combo),('extension',self.format_combo)]:
             value = filters.get(field,'')
             index = combo.findData(value)
@@ -233,6 +269,8 @@ class Workspace:
         self.subfolders.setChecked(filters.get('include_subfolders',True))
         self.place_query.setText(filters.get('place',''))
         self.geo_bounds = filters.get('geo_bounds','')
+        if self.map_toggle.isChecked() and self.geo_bounds != self.map_widget.visible_bounds():
+            self.map_follow.setChecked(False)
         self.gps_check.setChecked(filters.get('has_gps',False))
         if filters.get('date_from') and filters.get('date_to'):
             lower,upper = date.fromisoformat(filters['date_from']),date.fromisoformat(filters['date_to'])
@@ -298,8 +336,13 @@ class Workspace:
             return
         state = self.workspace_state()
         state['anchor'] = self.capture_anchor()
-        self.save_preferences(browser_state=state,thumbnail_size=self.thumbnail_size.value(),layout_mode=self.layout_combo.currentIndex(),
-                              sidebar=self.sidebar_toggle.isChecked(),details=self.details_toggle.isChecked(),
+        self.mode_sidebars[self.active_view] = self.sidebar_toggle.isChecked()
+        self.save_preferences(browser_state=state,thumbnail_size=self.thumbnail_size.value(),layout_mode=self.mode_layouts[0],
+                              studio_layout=self.mode_layouts[0],
+                              view_mode=self.active_view,table_layout=self.mode_layouts[1],table_sidebar=self.mode_sidebars[1],
+                              pick_collection=self.culling.target or self.preferences.values.get('pick_collection',''),
+                              pin_details=self.pin_details.isChecked(),
+                              sidebar=self.mode_sidebars[0],details=self.details_toggle.isChecked(),
                               splitter_sizes=self.splitter.sizes(),
                               window_geometry=bytes(self.saveGeometry().toHex()).decode())
 
@@ -307,8 +350,10 @@ class Workspace:
         self.update_month_header()
         self.save_context_timer.start()
 
-    def update_month_header(self):
-        index = self.gallery.indexAt(QPoint(12,12))
+    def update_month_header(self,first=None,last=None):
+        index = self.gallery.currentIndex() if self.active_view==2 else self.gallery.indexAt(QPoint(12,12))
+        if first is not None and not first <= index.row() <= last:
+            return
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         captured = (asset or {}).get('captured_at')
         months = ['Январь','Февраль','Март','Апрель','Май','Июнь','Июль','Август','Сентябрь','Октябрь','Ноябрь','Декабрь']
@@ -321,6 +366,8 @@ class Workspace:
             self.request_map()
 
     def request_map(self):
+        if not self.map_toggle.isChecked():
+            return
         self.map_serial += 1
         w,s,e,n = map(float,self.map_widget.visible_bounds().split(','))
         action = 'search_places' if self.mode!='browse' and not self.loading else 'library_places'
@@ -328,35 +375,43 @@ class Workspace:
                           viewport=self.map_widget.visible_bounds(),step=max(.0001,(e-w)/60))
 
     def fill_navigation(self,event):
-        folders = event['folders']
-        signature = tuple((r['folder'],r['count']) for r in folders)
-        if signature != self._folder_signature:
-            expanded = {key for key,item in getattr(self,'folder_items',{}).items() if item.isExpanded()}
-            self.folder_tree.clear()
-            root = QTreeWidgetItem(self.folder_tree,['Весь архив'])
-            root.setData(0,Qt.UserRole,'')
-            root.setExpanded(True)
-            items = {'':root}
-            counts = {}
-            for record in folders:
-                parts = record['folder'].split('/')
-                for i in range(1,len(parts)+1):
-                    key = '/'.join(parts[:i])
-                    counts[key] = counts.get(key,0)+record['count']
-                    if key not in items:
-                        item = QTreeWidgetItem(items['/'.join(parts[:i-1])],[parts[i-1]])
-                        item.setData(0,Qt.UserRole,key)
-                        item.setToolTip(0,key)
-                        items[key] = item
-            for key,item in items.items():
-                if key:
-                    item.setText(0,key.split('/')[-1]+f'  ·  {counts[key]:,}'.replace(',',' '))
-                    item.setExpanded(key in expanded)
-            self.folder_items = items
-            self._folder_signature = signature
-            self.filter_folder_tree(self.folder_find.text())
+        from .navigation import tree_counts
         current = self.folder_combo.currentData() or ''
-        if current in self.folder_items:
+        totals,direct = tree_counts(event['folders'],current)
+        recursive = self.subfolders.isChecked()
+        signature = tuple(totals.items()),recursive
+        if signature != self._folder_signature:
+            old_items = getattr(self,'folder_items',{})
+            expanded = {key for key,item in old_items.items() if item.isExpanded()}
+            tree = self.folder_tree
+            pos = tree.verticalScrollBar().value()
+            tree.setUpdatesEnabled(False)
+            try:
+                tree.clear()
+                items = {}
+                for key in sorted(totals):
+                    parent,_,label = key.rpartition('/')
+                    item = QTreeWidgetItem(items[parent] if key else tree,[label or 'Весь архив'])
+                    items[key] = item
+                    item.setData(0,Qt.UserRole,key)
+                    count = totals[key] if recursive or not key else direct.get(key,0)
+                    item.setText(1,f'{count:,}'.replace(',',' '))
+                    item.setTextAlignment(1,Qt.AlignRight|Qt.AlignVCenter)
+                    tip = (key or 'Весь архив')+f'\nФайлов с подпапками — {totals[key]:,}'.replace(',',' ')
+                    if key:
+                        tip += f'\nВ самой папке — {direct.get(key,0):,}'.replace(',',' ')
+                    item.setToolTip(0,tip)
+                    item.setToolTip(1,tip)
+                self.folder_items = items
+                self._folder_signature = signature
+                self.filter_folder_tree(self.folder_find.text())
+                for key in expanded | {''}:
+                    if key in items:
+                        items[key].setExpanded(True)
+                tree.verticalScrollBar().setValue(pos)
+            finally:
+                tree.setUpdatesEnabled(True)
+        if current in self.folder_items and self.folder_tree.currentItem()!=self.folder_items[current]:
             self.folder_tree.setCurrentItem(self.folder_items[current])
         self.timeline_combo.blockSignals(True)
         self.timeline_combo.clear()
@@ -376,7 +431,7 @@ class Workspace:
         for key,button in self.media_buttons.items():
             count = sum(event['media'].values()) if not key else event['media'].get(key,0)
             label = {'':'Все','photo':'Фото','video':'Видео'}[key]
-            button.setText(label if self.reference or self.search_box.text().strip() else f'{label} {count:,}'.replace(',',' '))
+            button.setToolTip(f'{label} · {count:,}'.replace(',',' '))
         self.refresh_people(event['people'])
 
     def choose_folder(self,item,*_):
@@ -425,6 +480,10 @@ class Workspace:
                 child.widget().deleteLater()
         entries = []
         filters = self.filters()
+        self.update_selection()
+        if self.collection_id:
+            title = (self.current_collection() or {}).get('name','Подборка')
+            entries.append(('Подборка · '+title,self.clear_collection,self.show_collections))
         if filters['folder']:
             entries.append((filters['folder'],lambda:self.folder_combo.setCurrentIndex(0),lambda:self.focus_filter(self.folder_find,0)))
         if filters['media_kind']:
@@ -465,7 +524,7 @@ class Workspace:
             row.addWidget(button)
             close = QPushButton('×')
             close.setFixedWidth(28)
-            close.setStyleSheet('padding: 7px 0;')
+            close.setStyleSheet('padding: 3px 0;')
             close.setToolTip('Снять фильтр: '+title)
             close.setAccessibleName('Снять фильтр: '+title)
             close.clicked.connect(remove)
@@ -478,13 +537,17 @@ class Workspace:
         self.chips_layout.addStretch()
         self.chips_panel.setVisible(bool(entries))
         folder = filters['folder'] or 'Весь архив'
-        self.breadcrumbs.setText(folder.replace('/','  ›  ')+('  · с подпапками' if filters.get('folder') and filters['include_subfolders'] else ''))
+        title = (self.current_collection() or {}).get('name') or folder.rsplit('/',1)[-1]
+        self.breadcrumbs.setText('Результаты поиска' if self.search_box.text().strip() or self.reference else title)
+        self.breadcrumbs.setToolTip(folder.replace('/','  ›  '))
         for key,button in self.media_buttons.items():
             button.setChecked(key == filters['media_kind'])
 
     def focus_filter(self, widget, tab=None):
         if widget is not self.search_box:
             self.sidebar_toggle.setChecked(True)
+            if self.filter_page.isAncestorOf(widget):
+                self.filter_page.ensureWidgetVisible(widget,0,5)
         if tab is not None:
             self.navigation_tabs.setCurrentIndex(tab)
         widget.setFocus(Qt.ShortcutFocusReason)
@@ -533,11 +596,49 @@ class Workspace:
         self.update_face_panel(save=True)
         self.reset_filters()
 
+    def pin_information(self,pinned):
+        self.pin_details.setText('Закреплено' if pinned else 'Закрепить')
+        self.save_context_timer.start()
+
+    def change_view(self,mode):
+        if mode not in (0,1,2) or mode==self.active_view:
+            return
+        previous = self.active_view
+        self.mode_sidebars[previous] = self.sidebar_toggle.isChecked()
+        self.active_view = mode
+        self.gallery.stop_stack_transition()
+        self.gallery.stop_hover()
+        self.gallery.stop_scroll()
+        self.gallery.preserve_view_position()
+        self.sidebar_toggle.setChecked(self.mode_sidebars[mode])
+        self.mode_pages.setCurrentIndex(int(mode==2))
+        for control in (self.layout_button,self.thumbnail_size,self.zoom_less,self.zoom_more):
+            control.setVisible(mode!=2)
+        if mode==2:
+            self.culling.sync(self.collection_id)
+            self.culling.display(self.gallery.currentIndex())
+            self.culling.film.setFocus()
+        else:
+            self.culling.clear()
+            self.layout_combo.setCurrentIndex(self.mode_layouts[mode])
+            self.resize_thumbnails()
+            self.gallery.setFocus()
+            if previous==2 and self.gallery.currentIndex().isValid():
+                self.gallery.scrollTo(self.gallery.currentIndex(),QAbstractItemView.PositionAtCenter)
+        self.save_context_timer.start()
+
     def resize_thumbnails(self,*_):
         if not hasattr(self,'delegate'):
             return
         self.gallery.preserve_view_position()
         self.gallery.stop_scroll()
+        mode = self.layout_combo.currentIndex()
+        if self.active_view!=2:
+            self.mode_layouts[self.active_view] = mode
+        for i,action in enumerate(self.layout_button.menu().actions()):
+            action.setChecked(i==mode)
+        self.layout_button.setToolTip('Компоновка · '+self.layout_combo.currentText())
+        self.gallery.mosaic = mode==3
         self.delegate.edge = self.thumbnail_size.value()
         self.delegate.proportions = self.layout_combo.currentIndex()==1
         self.delegate.full_frame = self.layout_combo.currentIndex()==2
@@ -561,6 +662,9 @@ class Workspace:
     def toggle_panels(self):
         if isinstance(QApplication.focusWidget(),QLineEdit):
             return
+        if self.pin_details.isChecked() and self.details_toggle.isChecked():
+            self.sidebar_toggle.toggle()
+            return
         visible = not self.sidebar_toggle.isChecked() and not self.details_toggle.isChecked()
         self.sidebar_toggle.setChecked(visible)
         self.details_toggle.setChecked(visible)
@@ -569,14 +673,26 @@ class Workspace:
         dialog = QDialog(self)
         dialog.setWindowTitle('Стопки снимков')
         form = QFormLayout(dialog)
-        label = QLabel('Время между соседними кадрами одной камеры.\n0 секунд — объединять только версии. Оригиналы и поиск сохраняются.')
+        label = QLabel('Соседние кадры с одной камеры в одной папке.\n0 секунд — объединять только версии. Каждый файл остаётся в поиске.')
         form.addRow(label)
         from PySide6.QtWidgets import QSpinBox
         seconds = QSpinBox()
         seconds.setRange(0,60)
         seconds.setSuffix(' с')
-        seconds.setValue(int(self.preferences.values.get('stack_seconds',2)))
+        seconds.setValue(self.presentation_options()['seconds'])
         form.addRow('Интервал серии',seconds)
+        visual = QCheckBox('Расширять серию до 15 с при визуальном сходстве')
+        visual.setChecked(self.presentation_options()['visual'])
+        visual.setToolTip('Сравниваем кадры по SigLIP 2 при наличии данных поиска. Порог сходства — 0,92.')
+        intervals = {True:int(self.preferences.values.get('stack_visual_seconds',5)),
+                     False:int(self.preferences.values.get('stack_seconds',2))}
+        def switch_rule(checked):
+            intervals[not checked] = seconds.value()
+            seconds.setMaximum(14 if checked else 60)
+            seconds.setValue(intervals[checked])
+        visual.toggled.connect(switch_rule)
+        seconds.setMaximum(14 if visual.isChecked() else 60)
+        form.addRow(visual)
         versions = QCheckBox('Объединять RAW, JPEG и производные версии')
         versions.setChecked(self.preferences.values.get('stack_versions',True))
         form.addRow(versions)
@@ -584,7 +700,9 @@ class Workspace:
         button.clicked.connect(dialog.accept)
         form.addRow(button)
         if dialog.exec() == QDialog.Accepted:
-            self.save_preferences(stack_seconds=seconds.value(),stack_versions=versions.isChecked())
+            intervals[visual.isChecked()] = seconds.value()
+            self.save_preferences(stack_seconds=intervals[False],stack_visual_seconds=intervals[True],
+                                  stack_visual=visual.isChecked(),stack_versions=versions.isChecked())
             self.expanded_stacks.clear()
             self.search(preserve_position=True)
 
@@ -597,11 +715,13 @@ class Workspace:
             first, _ = min(candidates, key=lambda pair: pair[0])
             row, asset = next((pair for pair in candidates if pair[0] == row),
                               min(candidates, key=lambda pair: pair[0]))
-            rect = self.gallery.visualRect(self.model.index(row))
+            view = self.culling.film if self.active_view==2 else self.gallery
+            rect = view.visualRect(self.model.index(row))
             self._pending_anchor = dict(asset_id=asset['id'], row=row, selected_id=asset['id'],
                                         offset_y=rect.y(), loaded_count=self.model.rowCount())
             self._stack_change = dict(request_id=self.request_id+1, geometry_prefix=first)
-            self.gallery.begin_stack_transition(key, rect)
+            if self.active_view!=2:
+                self.gallery.begin_stack_transition(key, rect)
         if key in self.expanded_stacks:
             self.expanded_stacks.remove(key)
         else:
@@ -612,15 +732,28 @@ class Workspace:
         self.expanded_stacks = values
         self.search(preserve_position=True)
 
-    def gallery_menu(self,point):
-        index = self.gallery.indexAt(point)
+    def gallery_menu(self,point,view=None):
+        view = view or self.gallery
+        index = view.indexAt(point)
         asset = index.data(PhotoModel.AssetRole) if index.isValid() else None
         if not asset:
             return
-        self.gallery.setCurrentIndex(index)
+        selection = self.gallery.selectionModel()
+        if selection.isSelected(index):
+            selection.setCurrentIndex(index,selection.SelectionFlag.NoUpdate)
+        else:
+            self.gallery.setCurrentIndex(index)
         menu = QMenu(self)
         menu.addAction('Открыть',lambda:self.view_photo(index))
         menu.addAction('Найти похожие',self.similar)
+        if items := self.selection_items():
+            menu.addSeparator()
+            self.add_actions(menu.addMenu(f'В подборку · {len(items)}'),self,items)
+            if self.collection_id:
+                menu.addAction('Убрать из подборки',self.remove_members)
+                menu.addAction('Экспорт всей подборки…',self.export_current)
+            menu.addAction(f'В корзину FotoArchive · {len(items)}\tDel',self.trash_selected)
+            menu.addSeparator()
         if asset.get('matched_moments'):
             from .video import timestamp_text
             moments = menu.addMenu('Найденные моменты')
@@ -635,7 +768,8 @@ class Workspace:
         menu.addSeparator()
         menu.addAction('Открыть оригинал',self.external_open)
         menu.addAction('Показать в Проводнике',self.reveal)
-        menu.exec(self.gallery.viewport().mapToGlobal(point))
+        menu.exec(view.viewport().mapToGlobal(point))
+        menu.deleteLater()
 
     def refresh_people(self,people):
         chosen = {item.data(Qt.UserRole) for item in self.people_list.selectedItems()}
@@ -687,10 +821,31 @@ class Workspace:
         dialog.deleteLater()
 
     def toggle_map(self,visible):
+        self.map_delay.stop()
         self.map_panel.setVisible(visible)
         if visible:
             height=max(200,int(self.preferences.values.get('map_height',330)))
             self.canvas_splitter.setSizes([height,max(180,self.canvas_splitter.height()-height)])
+            self.map_follow.setChecked(not self.geo_bounds)
+            self.request_map()
+            if self.map_widget.ready:
+                self.queue_map()
+        elif self.map_follow.isChecked() and self.geo_bounds:
+            self.select_map_bounds('')
+
+    def queue_map(self):
+        if self.map_toggle.isChecked():
+            self.map_delay.start()
+
+    def map_settled(self):
+        if not self.map_toggle.isChecked():
+            return
+        bounds = self.map_widget.visible_bounds()
+        if self.map_follow.isChecked() and bounds != self.geo_bounds:
+            self.geo_bounds = bounds
+            self.map_serial += 1
+            self.search()
+        else:
             self.request_map()
 
     def remember_map_height(self,*_):
@@ -703,6 +858,8 @@ class Workspace:
         self.map_retry.setVisible(status['state']=='error')
 
     def select_map_bounds(self,bounds):
+        self.map_delay.stop()
+        self.map_follow.setChecked(False)
         self.geo_bounds = bounds
         self.search()
 
@@ -741,7 +898,7 @@ class Workspace:
     def workspace_event(self,event):
         kind = event['type']
         if kind == 'library_navigation':
-            if event.get('serial')==self.navigation_serial:
+            if event.get('serial')==self.navigation_serial and not self.navigation_timer.isActive():
                 self.fill_navigation(event)
         elif kind == 'library_places':
             if event.get('serial')==self.map_serial:
@@ -765,28 +922,3 @@ class Workspace:
         else:
             return False
         return True
-
-    def apply_theme(self,theme,save=True):
-        from .ui import STYLE
-        app = QApplication.instance()
-        dark = theme=='dark' or theme=='system' and app.styleHints().colorScheme()==Qt.ColorScheme.Dark
-        palette = QPalette()
-        for role,color in [(QPalette.Window,'#25292d' if dark else '#eef0f1'),(QPalette.WindowText,'#e5e9eb' if dark else '#26373d'),
-                           (QPalette.Base,'#202428' if dark else '#ffffff'),(QPalette.Text,'#e5e9eb' if dark else '#26373d'),
-                           (QPalette.Button,'#343a3e' if dark else '#f9fafb'),(QPalette.ButtonText,'#e5e9eb' if dark else '#26373d'),
-                           (QPalette.Highlight,'#177c70'),(QPalette.HighlightedText,'#ffffff')]:
-            palette.setColor(role,QColor(color))
-        app.setPalette(palette)
-        replacements = {'#f4f6f8':'#25292d','#24323c':'#e5e9eb','#133d38':'#b5ddd6','#233d3a':'#d6e8e4',
-                        '#d5dfe3':'#465156','#e1e6ea':'#465156','#74828b':'#a4b0b5','#eef5f3':'#364f4c',
-                        '#edf1f3':'#30383c','#bfccd0':'#617078','#f1f3f5':'#30383c','background: white':'background: #30363a',
-                        'background: #fff;':'background: #30363a;'}
-        style = STYLE
-        if dark:
-            for old,new in replacements.items():
-                style = style.replace(old,new)
-        style += '\nQTreeWidget,QListWidget { border:0; background:transparent; } QTabWidget::pane { border:0; } QPushButton:checked { background:#177c70; color:white; }'
-        app.setStyleSheet(style)
-        self.map_widget.set_theme(dark)
-        if save:
-            self.save_preferences(theme=theme)

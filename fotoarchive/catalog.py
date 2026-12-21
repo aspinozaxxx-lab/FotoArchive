@@ -31,6 +31,14 @@ class Filters:
     min_megapixels: float = 0
     min_bytes: int = 0
     max_bytes: int = 0
+    collection_id: str = ""
+
+    def asset_source(self,db):
+        # Older read-only sessions may open before the worker creates this index.
+        if self.geo_bounds and not self.folder and db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='assets_geo_view'").fetchone():
+            return 'assets INDEXED BY assets_geo_view'
+        return 'assets'
 
     def expression(self, literal=False):
         clauses = ["present = 1", "metadata_ready = 1"]
@@ -44,6 +52,11 @@ class Filters:
                 clauses.append(f"{column} {operator} ?")
                 params.append(value)
 
+        if self.collection_id:
+            if literal:
+                raise ValueError('Resolve the collection against the catalogue first')
+            clauses.append("id IN (SELECT asset_id FROM collection_items WHERE collection_id=?)")
+            params.append(self.collection_id)
         if self.folder:
             folder = self.folder.replace("\\", "/").strip("/")
             if not self.include_subfolders:
@@ -52,8 +65,10 @@ class Filters:
                 escaped = folder.replace("'", "''")
                 clauses.append(f"(folder = '{escaped}' OR starts_with(folder, '{escaped}/'))")
             else:
-                clauses.append("(folder = ? OR substr(folder, 1, ?) = ?)")
-                params += [folder, len(folder) + 1, folder + "/"]
+                # With SQLite BINARY order the successor of '/' is '0'. This
+                # range includes children without matching 20070 or 2007-copy.
+                clauses.append("(folder = ? OR (folder >= ? AND folder < ?))")
+                params += [folder, folder + "/", folder + "0"]
         if self.unknown_date:
             clauses.append("captured_at IS NULL")
         else:
@@ -199,10 +214,19 @@ class Catalog:
         self.source_id = self.db.execute("SELECT id FROM sources WHERE root=?", (str(cfg.root.resolve()),)).fetchone()[0]
         from .media_units import MediaUnits
         self.media_units = MediaUnits(self)
+        from .video_archive import initialize as initialize_video
+        initialize_video(self)
         from .library import initialize_library
         initialize_library(self.db)
+        from .live_photos import initialize as initialize_live
+        initialize_live(self.db)
         self.db.executescript('''
             INSERT OR IGNORE INTO app_state(key,value) VALUES('browse_revision','0');
+            INSERT OR IGNORE INTO app_state(key,value) VALUES('visual_revision','0');
+            CREATE TRIGGER IF NOT EXISTS visual_update AFTER UPDATE OF embed_version ON assets
+            WHEN NEW.media_kind='photo' AND NEW.embed_version IS NOT OLD.embed_version BEGIN
+              UPDATE app_state SET value=CAST(value AS INTEGER)+1 WHERE key='visual_revision';
+            END;
             CREATE TRIGGER IF NOT EXISTS browse_insert AFTER INSERT ON assets BEGIN
               UPDATE app_state SET value=CAST(value AS INTEGER)+1 WHERE key='browse_revision';
             END;
@@ -234,11 +258,7 @@ class Catalog:
         with self.db:
             self.db.execute("UPDATE jobs SET status='pending' WHERE status='running'")
             self.db.execute("UPDATE unit_jobs SET status='pending' WHERE status='running'")
-            # Prior versions could race with eviction of a shared preview. Only
-            # those reproducible cache misses are retried, not damaged originals.
-            for table in ('jobs','unit_jobs'):
-                self.db.execute(f"UPDATE {table} SET status='pending',error=NULL WHERE status='error' AND instr(error,?)>0 AND instr(error,'WinError 2')>0",
-                                (str(self.cfg.data_dir/'previews'),))
+            self.recover_inference_errors()
             from .media_units import UNIT_STAGES
             for stage, version in UNIT_STAGES.items():
                 self.db.execute("UPDATE unit_jobs SET status='pending',model_version=? WHERE stage=? AND model_version<>?", (version, stage, version))
@@ -248,9 +268,36 @@ class Catalog:
                 self.db.execute(f"""INSERT OR IGNORE INTO jobs(asset_id,stage,file_version,model_version)
                     SELECT id,?,version,? FROM assets WHERE present=1 AND ({column} IS NULL OR {column}<>?)""", (stage, version, version))
                 self.db.execute("UPDATE jobs SET status='pending',model_version=? WHERE stage=? AND model_version<>?", (version, stage, version))
+        from .video_archive import schedule
+        schedule(self)
+
+    def recover_inference_errors(self):
+        # Windows errors use repr(path) with doubled backslashes. Narrow the
+        # retry to our generated cache and to failed model calls, never sources.
+        cache = str(self.cfg.data_dir / 'previews') + os.sep
+        self.db.execute("""UPDATE jobs SET status='pending',error=NULL
+            WHERE status='error' AND error LIKE '%Peak allocation%536,870,912 bytes%'
+            AND asset_id IN (SELECT id FROM assets WHERE extension IN ('.psd','.psb'))""")
+        for table in ('jobs', 'unit_jobs'):
+            self.db.execute(f"""UPDATE {table} SET status='pending',error=NULL
+                WHERE status='error' AND (
+                    ((instr(error,?) OR instr(error,?)) AND
+                     (instr(error,'[WinError 2]') OR instr(error,'[WinError 5]') OR instr(error,'[WinError 32]')))
+                    OR (stage IN ('faces','location','embedding') AND error LIKE 'UnicodeDecodeError:%utf-8%')
+                    OR (stage='video' AND error LIKE 'argument should be a bytes-like object%Image%')
+                )""", (cache, cache.replace('\\', '\\\\')))
+        # Reset only the parents of failed frames that actually have work.
+        self.db.execute("""UPDATE jobs SET status='pending',error=NULL WHERE status='error'
+            AND stage IN ('embedding','faces','video') AND EXISTS (
+              SELECT 1 FROM units u JOIN unit_jobs j ON j.unit_id=u.id
+              WHERE u.asset_id=jobs.asset_id AND j.stage=jobs.stage AND j.file_version=jobs.file_version
+              AND j.status='pending')""")
 
     def register(self, path: Path):
+        from .folders import in_trash
         path = path.resolve()
+        if in_trash(self.cfg.root.resolve(), path):
+            raise ValueError('Нельзя индексировать корзину FotoArchive')
         relative = path.relative_to(self.cfg.root.resolve()).as_posix()
         info = path.stat()
         key = os.path.normcase(str(path))
@@ -287,6 +334,10 @@ class Catalog:
             self.db.execute('UPDATE assets SET media_kind=? WHERE id=?', ('video' if path.suffix.lower() in VIDEO_FORMATS else 'photo', asset_id))
             for stage, model in (("metadata", MEDIA_VERSION), ("embedding", EMBED_VERSION), ("caption", CAPTION_VERSION), ("faces", FACE_VERSION), ("location", GEO_VERSION)):
                 self.db.execute("INSERT OR REPLACE INTO jobs(asset_id,stage,file_version,model_version) VALUES(?,?,?,?)", (asset_id, stage, version, model))
+            if path.suffix.lower() in VIDEO_FORMATS:
+                from .video_archive import pipeline_version
+                self.db.execute("INSERT OR REPLACE INTO jobs(asset_id,stage,file_version,model_version) VALUES(?,'video',?,?)",
+                                (asset_id, version, pipeline_version(self.cfg)))
             if old:
                 self._enqueue(asset_id, version)
         return asset_id, True
@@ -303,16 +354,31 @@ class Catalog:
         return self.media_units.asset_at(self.get(job['asset_id']), job.get('unit_id'))
 
     def current_job(self, job):
+        if job.get('stage') == 'video':
+            from .video_archive import pipeline_version
+            if job.get('model_version') != pipeline_version(self.cfg):
+                return False
         return self.db.execute('SELECT 1 FROM assets WHERE id=? AND version=? AND present=1',
                                (job['asset_id'], job['file_version'])).fetchone() is not None
 
-    def next_job(self, stages=None, asset_id=None):
+    def next_job(self, stages=None, asset_id=None, *, video_search=False):
         row = None
         asset_clause = ' AND a.id=?' if asset_id is not None else ''
         for stage in (stages or ("metadata", "embedding", "location", "faces", "caption")):
+            if stage == 'embedding' and video_search:
+                # Sample the existing frame plan independently of slow AV captions.
+                # A clip with no pending frame must not block later jobs.
+                media_clause = """ AND (a.media_kind<>'video' OR EXISTS (
+                    SELECT 1 FROM units u JOIN unit_jobs f ON f.unit_id=u.id
+                    WHERE u.asset_id=a.id AND u.kind='frame' AND f.stage='embedding'
+                    AND f.status='pending' AND f.file_version=a.version))"""
+            elif stage in ('embedding', 'caption', 'faces'):
+                media_clause = " AND (a.media_kind<>'video' OR NOT EXISTS(SELECT 1 FROM jobs v WHERE v.asset_id=a.id AND v.stage='video'))"
+            else:
+                media_clause = ''
             row = self.db.execute("""SELECT j.asset_id,j.stage,j.file_version,j.model_version FROM jobs j
               JOIN assets a ON a.id=j.asset_id WHERE j.status='pending' AND j.stage=? AND a.present=1
-              AND j.file_version=a.version AND (j.stage='metadata' OR a.metadata_ready=1)"""+asset_clause+
+              AND j.file_version=a.version AND (j.stage='metadata' OR a.metadata_ready=1)"""+asset_clause+media_clause+
               " ORDER BY j.asset_id LIMIT 1", [stage]+([asset_id] if asset_id is not None else [])).fetchone()
             if row:
                 break
@@ -336,17 +402,20 @@ class Catalog:
             self.db.execute("UPDATE assets SET " + ",".join(f"{k}=?" for k in allowed) + ",pixels=?,thumbnail=?,content_hash=?,metadata_ready=1 WHERE id=? AND version=?",
                 [metadata[k] for k in allowed] + [metadata["width"] * metadata["height"], str(thumbnail), content_hash, asset_id, job["file_version"]])
             self.db.execute('UPDATE assets SET duration_ms=? WHERE id=? AND version=?', (metadata.get('duration_ms', 0), asset_id, job['file_version']))
+            from .live_photos import remember
+            remember(self.db,asset_id,job['file_version'],metadata.get('live_content_id'),metadata.get('media_kind')=='video')
             self.media_units.create(job, metadata)
             indexed = self.db.execute('SELECT embed_version,face_version,geo_version FROM assets WHERE id=?',(asset_id,)).fetchone()
             if indexed and any(indexed):
                 self._enqueue(asset_id, job["file_version"])
 
-    def complete_embedding(self, job, vector):
+    def complete_embedding(self, job, vector, commit=True):
         import numpy as np
         if not self.current_job(job):
             return
         vector = np.asarray(vector, dtype=np.float32)
-        with self.db:
+        from contextlib import nullcontext
+        with self.db if commit else nullcontext():
             self.db.execute("INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?,?)", (job.get('unit_id', f"{job['asset_id']}:photo"), job["file_version"], EMBED_VERSION, len(vector), vector.tobytes()))
             if not job.get('unit_id'):
                 self.db.execute("UPDATE assets SET embed_version=? WHERE id=? AND version=?", (EMBED_VERSION, job["asset_id"], job["file_version"]))
@@ -379,7 +448,7 @@ class Catalog:
             self.db.execute("UPDATE units SET location_json=? WHERE asset_id=?", (json.dumps(location, ensure_ascii=False), job["asset_id"]))
             self._enqueue(job["asset_id"], job["file_version"])
 
-    def complete_faces(self, job, records):
+    def complete_faces(self, job, records, commit=True):
         import numpy as np
         if not self.current_job(job):
             return
@@ -397,7 +466,8 @@ class Catalog:
             temporary.replace(target)
             prepared.append((face_id, job["asset_id"], job["file_version"], FACE_VERSION,
                              json.dumps(face["box"]), json.dumps(face["landmarks"]), face["confidence"], face["vector"].astype(np.float32).tobytes(), str(target)))
-        with self.db:
+        from contextlib import nullcontext
+        with self.db if commit else nullcontext():
             if job.get('unit_id'):
                 self.db.execute('DELETE FROM faces WHERE id IN (SELECT face_id FROM face_units WHERE unit_id=?)', (job['unit_id'],))
             else:
@@ -443,10 +513,16 @@ class Catalog:
                 previous = self.db.execute('SELECT status FROM jobs WHERE asset_id=? AND stage=? AND file_version=?',
                     (job['asset_id'],job['stage'],job['file_version'])).fetchone()
         with self.db:
-            if job.get('unit_id'):
+            if job.get('unit_id') and job['stage'] == 'video':
+                from .video_archive import finish
+                finish(self, job, elapsed, error)
+            elif job.get('unit_id'):
                 self.media_units.finish(job, elapsed, error)
             else:
                 self.db.execute("UPDATE jobs SET status=?,error=?,elapsed=? WHERE asset_id=? AND stage=? AND file_version=?", ("error" if error else "done", error, elapsed, job["asset_id"], job["stage"], job["file_version"]))
+                if job['stage']=='metadata' and error:
+                    self.db.execute("UPDATE jobs SET status='error',error=? WHERE asset_id=? AND stage='video' AND file_version=?",
+                        (error,job['asset_id'],job['file_version']))
         if observer and previous and previous[0] != ('error' if error else 'done'):
             observer(job, error, source)
 
@@ -468,31 +544,55 @@ class Catalog:
         return np.frombuffer(row[0], dtype=np.float32).copy() if row else None
 
     def browse(self, filters: Filters, offset=0, limit=200, literal_query=""):
-        where, params = filters.expression()
+        from .live_photos import display_sql, decorate
+        where, params = display_sql(self,filters)
         if literal_query:
             where += " AND (instr(lower(filename),lower(?))>0 OR instr(lower(relative_path),lower(?))>0)"
             params += [literal_query, literal_query]
-        total = self.db.execute(f"SELECT count(*) FROM assets WHERE {where}", params).fetchone()[0]
-        rows = self.db.execute(f"SELECT * FROM assets WHERE {where} ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?", params + [limit, offset])
-        return [dict(r) for r in rows], total
+        source = filters.asset_source(self.db)
+        total = self.db.execute(f"SELECT count(*) FROM {source} WHERE {where}", params).fetchone()[0]
+        rows = self.db.execute(f"SELECT * FROM {source} WHERE {where} ORDER BY captured_at DESC,id DESC LIMIT ? OFFSET ?", params + [limit, offset])
+        items = [dict(r) for r in rows]
+        decorate(self,items)
+        return items, total
 
-    def stats(self):
-        result = dict(self.db.execute("""SELECT count(*) total,sum(metadata_ready) metadata,
-          sum(embed_version=?) embeddings,sum(caption_version=?) captions,
-          sum(metadata_ready=1 AND captured_at IS NULL) unknown_dates FROM assets WHERE present=1""", (EMBED_VERSION, CAPTION_VERSION)).fetchone())
+    def stats(self, inventory_counts=None):
+        from .video_archive import pipeline_version
+        if inventory_counts and inventory_counts['registered'] == self.db.execute(
+                "SELECT count(*) FROM assets WHERE present=1").fetchone()[0]:
+            result = {k:inventory_counts[k] for k in ('metadata','embeddings','captions','faces','locations','unknown_dates')}
+            result['total'] = inventory_counts['registered']
+        else:
+            result = dict(self.db.execute("""SELECT count(*) total,sum(metadata_ready) metadata,
+              sum(embed_version=?) embeddings,sum(caption_version=? OR (media_kind='video' AND caption_version=?)) captions,
+              sum(face_version=?) faces,sum(geo_version=?) locations,
+              sum(metadata_ready=1 AND captured_at IS NULL) unknown_dates FROM assets NOT INDEXED WHERE present=1""",
+              (EMBED_VERSION, CAPTION_VERSION,pipeline_version(self.cfg), FACE_VERSION, GEO_VERSION)).fetchone())
         result = {k: v or 0 for k, v in result.items()}
-        result["errors"] = self.db.execute("SELECT count(*) FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.status='error' AND a.present=1").fetchone()[0]
+        result['detected_faces'] = self.db.execute("""SELECT count(*) FROM faces f INDEXED BY faces_asset
+            JOIN assets a ON a.id=f.asset_id WHERE a.present=1 AND a.version=f.file_version
+            AND f.model_version=?""", (FACE_VERSION,)).fetchone()[0]
+        result['stage_errors'] = dict(self.db.execute("""SELECT j.stage,count(*) FROM jobs j
+            JOIN assets a ON a.id=j.asset_id WHERE j.status='error' AND a.present=1
+            AND j.file_version=a.version GROUP BY j.stage"""))
+        result["errors"] = sum(result['stage_errors'].values())
         result["pending"] = self.db.execute("SELECT count(*) FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.status IN ('pending','running') AND a.present=1 AND j.file_version=a.version").fetchone()[0]
         result["outbox"] = self.db.execute("SELECT count(*) FROM outbox").fetchone()[0]
-        result["faces"], result["locations"] = self.db.execute("SELECT coalesce(sum(face_version=?),0),coalesce(sum(geo_version=?),0) FROM assets WHERE present=1", (FACE_VERSION, GEO_VERSION)).fetchone()
         result['video_frames'] = {row['stage']: row['n'] for row in self.db.execute("SELECT j.stage,count(*) n FROM unit_jobs j JOIN units u ON u.id=j.unit_id JOIN assets a ON a.id=u.asset_id WHERE j.status='done' AND a.present=1 AND j.file_version=a.version GROUP BY j.stage")}
         result['video_frames']['total'] = self.db.execute("SELECT count(*) FROM units u JOIN assets a ON a.id=u.asset_id WHERE u.kind='frame' AND a.present=1").fetchone()[0]
+        result['video_segments'] = dict(self.db.execute('''SELECT count(*) total,
+            coalesce(sum(j.status='done'),0) done,coalesce(sum(j.status='running'),0) running,
+            coalesce(sum(j.status='error'),0) errors FROM unit_jobs j JOIN units u ON u.id=j.unit_id
+            JOIN assets a ON a.id=u.asset_id WHERE j.stage='video' AND a.present=1 AND j.file_version=a.version''').fetchone())
+        result['video_files'] = dict(self.db.execute('''SELECT count(*) total,coalesce(sum(j.status='done'),0) done
+            FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.stage='video' AND a.present=1 AND j.file_version=a.version''').fetchone())
         return result
 
     def name_matches(self, query: str, filters: Filters, limit=200, offset=0):
         if len(query.strip()) < 3:
             return []
-        where, params = filters.expression()
+        from .live_photos import display_sql
+        where, params = display_sql(self,filters)
         literal = '"' + query.strip().replace('"', '""') + '"'
         return [dict(row) for row in self.db.execute(
             f"SELECT a.* FROM asset_names JOIN assets a ON a.id=asset_names.rowid WHERE asset_names MATCH ? AND {where} ORDER BY a.id LIMIT ? OFFSET ?",
@@ -516,6 +616,7 @@ class Catalog:
 
 def enumerate_source(cfg: Settings, skip_includes=()):
     """Yield bounded directory entries only in explicitly enabled subtrees."""
+    from .folders import in_trash
     root = cfg.root.resolve()
     if not root.is_dir():
         raise FileNotFoundError(f"Источник недоступен: {root}. Каталог сохранён.")
@@ -530,7 +631,7 @@ def enumerate_source(cfg: Settings, skip_includes=()):
         stack = [selected]
         while stack:
             folder = stack.pop()
-            if folder in visited or folder in skip:
+            if folder in visited or folder in skip or in_trash(root, folder):
                 continue
             visited.add(folder)
             with os.scandir(folder) as entries:

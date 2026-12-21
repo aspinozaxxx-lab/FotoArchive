@@ -36,8 +36,9 @@ class Presentation:
     def configure(self, options):
         if self.options == options:
             return
-        if any(self.options.get(k) != options.get(k) for k in ('seconds', 'versions')):
+        if any(self.options.get(k) != options.get(k) for k in ('seconds', 'versions', 'visual')):
             self.mapping_ready = False
+            self.matches_signature = None
         self.options = dict(options)
         self.signature = None
 
@@ -55,7 +56,12 @@ class Presentation:
           CREATE TEMP TABLE stack_map(asset_id INTEGER PRIMARY KEY,stack_key TEXT NOT NULL);
           CREATE INDEX stack_map_key ON stack_map(stack_key);''')
         seconds = min(60, max(0, int(self.options.get('seconds', 2))))
-        if seconds:
+        if seconds and self.options.get('visual'):
+            from .visual_stacks import visual_groups
+            with self.db:
+                self.db.executemany('INSERT INTO stack_map VALUES(?,?)',
+                    visual_groups(self.session.catalog, seconds, self.options.get('versions',True)))
+        elif seconds:
             # A run is confined to one camera and folder. Unknown dates and videos
             # are never inferred to be a burst. Group identity survives filtering.
             folder = 'version_folder(folder)' if self.options.get('versions', True) else 'folder'
@@ -116,15 +122,18 @@ class Presentation:
               CREATE TEMP TABLE grouped_matches(asset_id INTEGER PRIMARY KEY,ordinal INTEGER,key TEXT,
                 first INTEGER,n INTEGER,choice INTEGER,total INTEGER,media_kind TEXT,width INTEGER,height INTEGER);
               ''')
-            self.db.execute('''INSERT INTO grouped_matches
+            from .live_photos import kind_sql
+            self.db.execute(f'''INSERT INTO grouped_matches
           WITH candidates AS MATERIALIZED (
-            SELECT s.asset_id,s.ordinal,a.media_kind,a.width,a.height,coalesce(m.stack_key,'a:'||s.asset_id) key,
-              CASE WHEN c.asset_id=s.asset_id THEN 0 ELSE 1 END cover
+            SELECT s.asset_id,s.ordinal,{kind_sql(self.session.catalog,'a.')} media_kind,a.width,a.height,coalesce(m.stack_key,'a:'||s.asset_id) key,
+            CASE WHEN c.asset_id=s.asset_id THEN 0 WHEN p.asset_id IS NOT NULL THEN 1 ELSE 2 END cover
             FROM active_search s JOIN assets a ON a.id=s.asset_id
             LEFT JOIN stack_map m ON m.asset_id=s.asset_id
             LEFT JOIN stack_covers c ON c.stack_key=m.stack_key
+            LEFT JOIN (SELECT DISTINCT asset_id FROM stack_covers) p ON p.asset_id=s.asset_id
             WHERE a.present=1 AND s.file_version=a.version''' + condition + '''),
-          grouped AS (SELECT key,min(ordinal) first,count(*) n,min(CASE WHEN cover=0 THEN ordinal END) cover_ordinal
+          grouped AS (SELECT key,min(ordinal) first,count(*) n,
+            coalesce(min(CASE WHEN cover=0 THEN ordinal END),min(CASE WHEN cover=1 THEN ordinal END)) cover_ordinal
             FROM candidates GROUP BY key)
           SELECT c.asset_id,c.ordinal,c.key,g.first,g.n,
             CASE WHEN c.ordinal=coalesce(g.cover_ordinal,g.first) THEN 1 ELSE c.ordinal+2 END,

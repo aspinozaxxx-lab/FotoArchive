@@ -156,12 +156,16 @@ def test_footer_uses_source_total_instead_of_growing_registered_count(qtbot, tmp
     for registered, processed in ((4, 2), (21, 15), (40, 40)):
         window.on_event({'type': 'status', 'paused': False,
             'stats': {'total': registered, 'metadata': processed - 1, 'embeddings': 0, 'captions': 0,
-                      'faces': 0, 'locations': 0, 'errors': 1, 'pending': 100},
+                      'faces': 1, 'detected_faces': 3, 'locations': 0, 'errors': 1, 'pending': 100},
             'inventory': {'phase': 'ready', 'total': 1000, 'counts': {
                 'scanned': processed, 'metadata': processed - 1, 'unreadable': 1}}})
         assert label.text() == f'Каталог  {processed} / 1 000'
         assert bar.maximum() == 1000 and bar.value() == processed
         assert 'Не удалось прочитать: 1' in label.toolTip()
+        faces, face_bar, _ = window.progress_bars['faces']
+        assert 'найдено 3' in faces.text()
+        assert face_bar.value()==1 and face_bar.maximum()==999
+        assert window.progress_bars['embeddings'][1].maximum()==999
     window.on_event({'type': 'source_inventory', 'inventory': {
         'phase': 'error', 'total': None, 'last_total': 1000, 'error': 'Disk unavailable'}})
     assert 'подсчёт недоступен' in label.text()

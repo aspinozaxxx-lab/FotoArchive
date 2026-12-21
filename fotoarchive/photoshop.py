@@ -52,7 +52,8 @@ def metadata_image(path):
 def open_image(path):
     record = read_record(path, pixels=True)
     document = PSDImage(record)
-    document._max_alloc_bytes = 512 * 1024**2
+    # A flattened 18 MP, four-channel document needs about 820 MiB at peak.
+    document._max_alloc_bytes = 1024**3
     image = document.topil(apply_icc=True)
     if image is None:
         raise ValueError('PSD/PSB не содержит сведённого изображения. Сохраните его с включённой совместимостью Photoshop.')
