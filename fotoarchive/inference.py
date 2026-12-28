@@ -88,8 +88,13 @@ class Embedder:
         if tower not in self.sessions:
             options = self.ort.SessionOptions()
             options.enable_mem_pattern = False
+            if self.provider == 'CPUExecutionProvider':
+                # The FP16 SigLIP graph needs ORT's precision casts on CPUs
+                # without native half arithmetic. Extended LayerNorm fusion
+                # drops one of those inputs on the text tower.
+                options.graph_optimization_level = self.ort.GraphOptimizationLevel.ORT_ENABLE_BASIC
             options.execution_mode = self.ort.ExecutionMode.ORT_SEQUENTIAL
-            options.intra_op_num_threads = 4
+            options.intra_op_num_threads = 2 if self.provider == 'CPUExecutionProvider' else 4
             dimensions = ({"batch_size": self.IMAGE_BATCH, "num_channels": 3, "height": 224, "width": 224}
                           if tower == "vision" else {"batch_size": 1, "sequence_length": 64})
             for name, value in dimensions.items():
@@ -100,7 +105,8 @@ class Embedder:
             if self.provider == 'CUDAExecutionProvider':
                 options_gpu.update(use_tf32=0, cudnn_conv_algo_search='HEURISTIC')
             model = self.cfg.data_dir / "models/siglip/onnx" / f"{tower}_model_fp16.onnx"
-            self.sessions[tower] = create_session(self.ort, model, options, self.provider, options_gpu, self.cpu_test_only)
+            cpu = self.cpu_test_only or self.provider == 'CPUExecutionProvider'
+            self.sessions[tower] = create_session(self.ort, model, options, self.provider, options_gpu, cpu)
         return self.sessions[tower]
 
     def reload_session(self, name):

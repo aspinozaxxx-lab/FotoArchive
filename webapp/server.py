@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import secrets
+import signal
 import ssl
 import time
 from urllib.parse import quote
@@ -18,7 +19,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 
 from fotoarchive.config import Settings
-from . import CONFIG
+from . import CONFIG, RUNTIME
 from .library import Library, Files, save_selection, string
 from . import download, people
 from .maps import Maps
@@ -124,6 +125,9 @@ class MediaResponse(web.FileResponse):
 def create_app(account,cfg):
     sessions = Sessions(account)
     lan = ip_network(account['network'])
+    additional = tuple(ip_network(value) for value in account.get('additional_networks', ()))
+    if any(not net.is_private or net.prefixlen < 16 for net in additional):
+        raise ValueError('Additional access must be limited to private subnets')
     hosts = {f'{host}:{PORT}' for host in ('localhost','127.0.0.1',account['host'])}
     public = {'/':'index.html','/app.js':'app.js','/studio.css':'studio.css','/iris.svg':'iris.svg'}
     public.update({'/people.js':'people.js','/places.js':'places.js'})
@@ -145,7 +149,8 @@ def create_app(account,cfg):
     @web.middleware
     async def gate(request,handler):
         peer = ip_address(request.remote)
-        if not request.secure or (peer not in lan and not peer.is_loopback) or request.host.lower() not in hosts:
+        allowed = peer.is_loopback or peer in lan or any(peer in net for net in additional)
+        if not request.secure or not allowed or request.host.lower() not in hosts:
             raise web.HTTPForbidden()
         if request.method=='POST' and (request.headers.get('Origin')!='https://'+request.host
                 or request.content_type!='application/json' or request.headers.get('X-FotoArchive')!='1'):
@@ -309,28 +314,36 @@ async def listen(account,cfg):
     app = create_app(account,cfg)
     runner = web.AppRunner(app,access_log=None,handler_cancellation=True,keepalive_timeout=20)
     await runner.setup()
-    pid = CONFIG/'server.pid'
-    signal = CONFIG/'stop'
+    pid = RUNTIME/'server.pid'
+    stop_file = RUNTIME/'stop'
+    stop = asyncio.Event()
+    if os.name == 'posix':
+        asyncio.get_running_loop().add_signal_handler(signal.SIGTERM,stop.set)
     try:
         tls = context(CONFIG)
-        for host in ('127.0.0.1',account['host']):
+        bind = os.environ.get('FOTOARCHIVE_BIND')
+        for host in ([bind] if bind else ('127.0.0.1',account['host'])):
             await web.TCPSite(runner,host,PORT,ssl_context=tls).start()
-        signal.unlink(missing_ok=True)
+        stop_file.unlink(missing_ok=True)
         pid.write_text(str(os.getpid()),'ascii')
-        while not signal.exists():
-            await asyncio.sleep(.8)
+        while not stop_file.exists() and not stop.is_set():
+            try:
+                await asyncio.wait_for(stop.wait(),.8)
+            except TimeoutError:
+                pass
     finally:
         await runner.cleanup()
         if pid.exists() and pid.read_text('ascii')==str(os.getpid()):
             pid.unlink(missing_ok=True)
-            signal.unlink(missing_ok=True)
+            stop_file.unlink(missing_ok=True)
 
 
 def main():
     import socket
     from logging.handlers import RotatingFileHandler
+    RUNTIME.mkdir(mode=0o700,parents=True,exist_ok=True)
     logging.basicConfig(level=logging.WARNING,handlers=[RotatingFileHandler(
-        CONFIG/'service.log',maxBytes=200000,backupCount=1,encoding='utf8')])
+        RUNTIME/'service.log',maxBytes=200000,backupCount=1,encoding='utf8')])
     logging.getLogger('aiohttp.server').disabled = True
     account = json.loads((CONFIG/'account.json').read_text('utf8'))
     cfg = Settings.load()
@@ -338,7 +351,7 @@ def main():
     for attempt in range(90):
         try:
             with socket.socket() as check:
-                check.bind((account['host'],0))
+                check.bind((os.environ.get('FOTOARCHIVE_BIND') or account['host'],0))
             break
         except OSError:
             time.sleep(2)

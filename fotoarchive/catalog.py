@@ -119,7 +119,25 @@ class Catalog:
         reader = cls.__new__(cls)
         reader.cfg = cfg
         uri = (cfg.data_dir / 'catalog.sqlite3').resolve().as_uri() + '?mode=ro'
-        reader.db = sqlite3.connect(uri, uri=True, timeout=1)
+        portable = os.environ.get('FOTOARCHIVE_SEARCH') == 'portable'
+        if portable:
+            compact = (cfg.data_dir/'portable'/'browse.sqlite3').resolve().as_uri()+'?mode=ro&immutable=1'
+            reader.db = sqlite3.connect(compact, uri=True, timeout=1)
+            try:
+                # Only the read-heavy media tables are mirrored. Mutable people,
+                # collections and their revisions always come from the catalogue.
+                reader.db.execute('ATTACH DATABASE ? AS archive', (uri,))
+                identity,revision = reader.db.execute('SELECT identity, revision FROM snapshot_info').fetchone()
+                if any(reader.state(k)!=v for k,v in json.loads(revision).items()):
+                    raise ValueError('Browse snapshot belongs to a different catalogue')
+                reader.layout_identity = identity
+                reader.stack_snapshot = cfg.data_dir/'portable'/'stacks.sqlite3'
+                reader.db.execute('PRAGMA mmap_size=805306368')
+            except Exception:
+                reader.db.close()
+                raise
+        else:
+            reader.db = sqlite3.connect(uri, uri=True, timeout=1)
         reader.db.row_factory = sqlite3.Row
         reader.db.create_function('lower',1,lambda s:s.casefold() if s else '',deterministic=True)
         reader.db.execute('PRAGMA cache_size=-16384')

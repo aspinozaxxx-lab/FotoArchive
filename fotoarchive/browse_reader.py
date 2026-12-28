@@ -19,6 +19,8 @@ class StackMaps:
 
     def get(self,options):
         key = options.get('seconds',2),options.get('versions',True),bool(options.get('visual'))
+        if key == (5,True,True) and getattr(self.catalog,'stack_snapshot',None):
+            return self.catalog.stack_snapshot
         if key not in self.maps:
             from .presentation import Presentation
             Presentation(SimpleNamespace(catalog=self.catalog),options).mapping()
@@ -68,7 +70,8 @@ class BrowseViews:
         self.maps = StackMaps(self.control)
         from .browse_cache import BrowseCache
         self.cache = BrowseCache(cfg)
-        self.identity = self.control.state('catalog_identity') or str((cfg.data_dir/'catalog.sqlite3').stat().st_ctime_ns)
+        self.identity = (getattr(self.control,'layout_identity',None) or self.control.state('catalog_identity')
+                         or str((cfg.data_dir/'catalog.sqlite3').stat().st_ctime_ns))
 
     def current_revision(self, command):
         opts = command.get('presentation',{})

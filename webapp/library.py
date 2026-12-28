@@ -3,7 +3,8 @@ from collections import OrderedDict
 from contextlib import closing
 from datetime import date
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PureWindowsPath
 import sqlite3
 from threading import Lock
 from time import monotonic
@@ -63,13 +64,29 @@ def project(row,keys):
     return {k:row[k] for k in keys if k in row and row[k] not in ('',None)}
 
 
+def mounted_path(stored, original_root, mount):
+    """Translate a Windows snapshot at read time. safe_file checks the resolved path."""
+    if not stored or not original_root:
+        return stored
+    try:
+        relative = PureWindowsPath(stored).relative_to(PureWindowsPath(original_root))
+    except ValueError:
+        raise FileNotFoundError from None
+    if not relative.parts or '..' in relative.parts or any(':' in part for part in relative.parts):
+        raise FileNotFoundError
+    return str(mount.joinpath(*relative.parts))
+
+
 def lookup(cat,asset_id,version):
     result = cat.db.execute('''SELECT a.* FROM assets a WHERE id=? AND version=? AND present=1
         AND metadata_ready=1 AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)''',
         (asset_id,version)).fetchone()
     if not result:
         raise FileNotFoundError
-    return dict(result)
+    row = dict(result)
+    row['path'] = mounted_path(row['path'],os.getenv('FOTOARCHIVE_SOURCE_ROOT'),cat.cfg.root)
+    row['thumbnail'] = mounted_path(row['thumbnail'],os.getenv('FOTOARCHIVE_SOURCE_DATA'),cat.cfg.data_dir)
+    return row
 
 
 def safe_file(path,root,suffixes):
@@ -90,7 +107,8 @@ class Files:
             if not face:
                 raise FileNotFoundError
             lookup(cat,face['asset_id'],face['file_version'])
-            return safe_file(face['thumbnail'],self.cfg.data_dir/'faces',{'.webp'})
+            path = mounted_path(face['thumbnail'],os.getenv('FOTOARCHIVE_SOURCE_DATA'),self.cfg.data_dir)
+            return safe_file(path,self.cfg.data_dir/'faces',{'.webp'})
 
     def frame(self,face_id):
         from fotoarchive.media import PreviewCache
@@ -184,6 +202,8 @@ class Library:
         for sess in self.searches.values():
             sess.catalog.close()
         self.searches.clear()
+        if self.index:
+            self.index.close()
         if self.views:
             self.views.close()
             self.views = None
@@ -195,13 +215,15 @@ class Library:
 
     def warm_search(self):
         """Only after sign-in, on a separate thread from directory browsing."""
-        cat = self.open()
         if self.index is None:
-            from fotoarchive.search import SearchIndex
-            self.index = SearchIndex.open_reader(cat)
+            self.search_index()
         if self.encoder is None:
             from fotoarchive.inference import Embedder
-            candidate = Embedder(self.cfg)
+            # Only the query text is encoded here. Images are never reprocessed.
+            if os.name == 'nt':
+                candidate = Embedder(self.cfg)
+            else:
+                candidate = Embedder(self.cfg, provider='CPUExecutionProvider')
             candidate.text('фотография')
             self.encoder = candidate
 
@@ -228,6 +250,11 @@ class Library:
                                      status=self.status())
 
     def search_index(self):
+        if os.environ.get('FOTOARCHIVE_SEARCH')=='portable':
+            if self.index is None:
+                from .portable import PortableIndex
+                self.index = PortableIndex(self.open())
+            return self.index
         from fotoarchive.search import SearchIndex
         if self.index is None:
             self.index = SearchIndex.open_reader(self.open())

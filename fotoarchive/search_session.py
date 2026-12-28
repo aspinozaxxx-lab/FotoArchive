@@ -20,7 +20,7 @@ class SearchSession:
         self.face_stream = None
         from .live_photos import searchable_pairs
         self.live_matches = searchable_pairs(catalog,filters) if mode!='browse' and vector is not None else {}
-        self.ann = mode == "semantic" and vector is not None and bool(catalog.state("ann_rows", 0))
+        self.ann = mode == "semantic" and vector is not None and bool(catalog.state("ann_rows", 0)) and not getattr(index,'exact_only',False)
         self.exact_phase = False
         self.stream_offset = 0
         self.ordinal = 0
@@ -62,7 +62,7 @@ class SearchSession:
             from .face_search import CombinedFaceStream, FaceSearchStream
             refs = list(np.atleast_2d(vector))
             self.face_stream = (CombinedFaceStream(catalog,index,refs,filters,excluded_faces)
-                                if len(refs)>1 and hasattr(index,'faces')
+                                if hasattr(index,'face_batches') or (len(refs)>1 and hasattr(index,'faces'))
                                 else FaceSearchStream(index,refs,filters,excluded_faces))
         if mode == "browse":
             # Freeze membership and ordering on disk, not in Qt or Python.

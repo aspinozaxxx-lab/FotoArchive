@@ -68,6 +68,14 @@ class FaceSearchStream:
         return hits, bool(self.heap)
 
 
+def face_batches(index, filters, excluded=()):
+    if hasattr(index, 'face_batches'):
+        return index.face_batches(filters, excluded)
+    query = (index.faces.search().where(index.face_where(filters,excluded)).limit(None)
+             .select(['unit_id','asset_id','version','vector']))
+    return query.to_batches(batch_size=2048)
+
+
 class CombinedFaceStream:
     """Scan a filtered face vector batch once for all poses of a person.
 
@@ -75,15 +83,14 @@ class CombinedFaceStream:
     searches and removing repeated hits. Only matching IDs spill to SQLite.
     """
     def __init__(self,catalog,index,vectors,filters,excluded=()):
-        index.collect_flush(wait=True)
+        if hasattr(index, 'collect_flush'):
+            index.collect_flush(wait=True)
         db = catalog.db
         refs = np.asarray(vectors,dtype=np.float32)
         refs = refs / np.maximum(np.linalg.norm(refs,axis=1,keepdims=True),1e-12)
-        query = (index.faces.search().where(index.face_where(filters,excluded)).limit(None)
-                 .select(['unit_id','asset_id','version','vector']))
         db.executescript('''DROP TABLE IF EXISTS temp.face_ranking;
             CREATE TEMP TABLE face_ranking(unit_id TEXT,asset_id INTEGER,version INTEGER,face_score REAL);''')
-        batches = query.to_batches(batch_size=2048)
+        batches = face_batches(index,filters,excluded)
         try:
             with db:
                 for batch in batches:
@@ -147,9 +154,7 @@ def boundary_suggestions(index, vectors, filters, excluded=(), limit=6):
     excluded = set(excluded)
     pools = [[], []]
     pool_size = 128
-    query = (index.faces.search().where(index.face_where(filters)).limit(None)
-             .select(["unit_id", "asset_id", "version", "vector"]))
-    reader = query.to_batches(batch_size=2048)
+    reader = face_batches(index,filters)
     try:
         for batch in reader:
             matrix = batch.column("vector").flatten().to_numpy(zero_copy_only=False).reshape(-1, 128)

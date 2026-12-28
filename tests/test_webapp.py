@@ -43,7 +43,8 @@ def test_map_includes_manual_coordinates_combines_filters_and_releases(catalog):
                 app.page(dict(geo_bounds=bad))
 
 
-def test_web_faces_suggestions_multi_example_review_and_save(catalog):
+@pytest.mark.parametrize("portable",[False,True])
+def test_web_faces_suggestions_multi_example_review_and_save(catalog,portable,monkeypatch):
     from PIL import Image
     import numpy as np
     from webapp.people import save_person,person,PersonChanged
@@ -59,6 +60,12 @@ def test_web_faces_suggestions_multi_example_review_and_save(catalog):
         ids.append(catalog.faces_for(aid)[0]['id'])
     index = SearchIndex(catalog)
     index.write_auxiliary(*index.auxiliary_rows([catalog.get(i) for i in range(1,11)]))
+    if portable:
+        pytest.importorskip('Stemmer')
+        from webapp.snapshot import export_snapshot
+        index.flush_all()
+        export_snapshot(catalog,catalog.cfg.data_dir/'portable')
+        monkeypatch.setenv('FOTOARCHIVE_SEARCH','portable')
     files=Files(catalog.cfg)
     assert files.get('details',1,1)['faces']==[{'id':ids[0],'box':[.15,.22,.59,.78]}]
     assert files.portrait(ids[1]).is_file()
@@ -80,10 +87,51 @@ def test_web_faces_suggestions_multi_example_review_and_save(catalog):
         for bad in [dict(examples=['unknown']),dict(examples=ids[:1],q='text'),dict(examples=ids*18)]:
             with pytest.raises(ValueError):
                 app.page(bad)
+    if portable:
+        # A static snapshot must refuse a changed media library.
+        catalog.set_state('browse_revision',catalog.state('browse_revision')+1)
+        with pytest.raises(ValueError,match='different catalogue'):
+            files.portrait(ids[0])
+        return
     with catalog.db:
         catalog.db.execute('UPDATE assets SET present=0 WHERE id=1')
     with pytest.raises(FileNotFoundError):
         files.portrait(ids[0])
+
+
+def test_web_portable_snapshot_search_and_saved_views(catalog,monkeypatch):
+    pytest.importorskip('Stemmer')
+    import numpy as np
+    from fotoarchive.search import SearchIndex
+    from fotoarchive.catalog import Filters
+    from webapp.snapshot import export_snapshot
+    directory = catalog.cfg.data_dir/'portable'
+    with closing(SearchIndex(catalog)) as index:
+        for i in (1,2,3,9):
+            job = dict(asset_id=i,file_version=1)
+            catalog.db.execute("INSERT INTO units(id,asset_id,kind) VALUES(?,?,'photo')",(f'{i}:photo',i))
+            catalog.complete_embedding(job,np.eye(1,768,i,dtype=np.float32)[0])
+            catalog.complete_caption(job,dict(description='две собаки' if i==3 else 'горы'))
+        with pytest.raises(ValueError,match='pending'):
+            export_snapshot(catalog,directory)
+        index.flush_all()
+        export_snapshot(catalog,directory)
+    monkeypatch.setenv('FOTOARCHIVE_SEARCH','portable')
+    with closing(Library(catalog.cfg)) as app:
+        assert app.page({})['files']==10 and app.views.cache.saved_signature
+        assert app.page(dict(folder='2003'))['files']==8
+        assert app.page(dict(media_kind='video'))['files']==1
+        assert app.navigation()['media']=={'video':1,'photo':9}
+        assert app.page(dict(similar=1))['items'][0]['id']!=1
+        index=app.search_index()
+        vector=app.open().vector(2)
+        assert index.candidates(vector,'',Filters())[0]['id']==2
+        assert index.candidates(vector,'собака',Filters())[0]['id']==3
+        assert [x['id'] for x in index.candidates(vector,'',Filters(folder='2004'))]==[9]
+        assert index.candidates(vector,'',Filters(folder='none'))==[]
+        cid=save_selection(catalog.cfg,dict(name='Альбом',items=[[2,1]]))['collection_id']
+        assert app.page(dict(collection_id=cid))['files']==1
+        assert [x['id'] for x in index.candidates(vector,'',Filters(collection_id=cid))]==[2]
 
 
 def test_collection_zip_streams_duplicate_names_video_and_failures(catalog):
@@ -120,6 +168,36 @@ def test_collection_zip_streams_duplicate_names_video_and_failures(catalog):
     assert all(p.read_bytes()==data for p,data in before)
     with pytest.raises(FileNotFoundError):
         download.members(catalog.cfg,'missing','original')
+
+
+def test_windows_snapshot_paths_and_original_zip(catalog, tmp_path, monkeypatch):
+    from webapp.download import chunks
+    from webapp.library import mounted_path
+    cfg=catalog.cfg
+    root = r'F:\MyFoto'
+    data = r'D:\FotoArchiveData'
+    monkeypatch.setenv('FOTOARCHIVE_SOURCE_ROOT', root)
+    monkeypatch.setenv('FOTOARCHIVE_SOURCE_DATA', data)
+    path = cfg.root/'2003'/'Вечер дома.jpg'
+    path.parent.mkdir(parents=True,exist_ok=True)
+    path.write_bytes(b'original')
+    thumb=cfg.data_dir/'thumbnails'/'0'/'1_1.webp'
+    thumb.parent.mkdir(parents=True,exist_ok=True)
+    thumb.write_bytes(b'preview')
+    old=root+r'\2003\Вечер дома.jpg'
+    with catalog.db:
+        catalog.db.execute('UPDATE assets SET path=?,size=?,mtime_ns=?,thumbnail=? WHERE id=1',
+            (old,path.stat().st_size,path.stat().st_mtime_ns,data+r'\thumbnails\0\1_1.webp'))
+    files=Files(cfg)
+    assert files.get('original',1,1)==path
+    assert files.get('thumb',1,1)==thumb
+    assert catalog.get(1)['path']==old
+    with ZipFile(BytesIO(b''.join(chunks(cfg,[(1,1)],'original')))) as archive:
+        assert archive.read(path.name)==b'original'
+    for bad in (r'F:\MyFoto2\1.jpg',r'F:\MyFoto\..\1.jpg',r'..\1.jpg',r'F:\MyFoto\x:stream',
+                r'\\server\folder\x.jpg',r'C:\x.jpg'):
+        with pytest.raises(FileNotFoundError):
+            mounted_path(bad,root,cfg.root)
 
 
 def test_files_and_selection(catalog,tmp_path):
