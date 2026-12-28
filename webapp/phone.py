@@ -1,0 +1,338 @@
+"""Resumable imports from Photos. A received Live Photo is one atomic item.
+
+The desktop snapshot and its read-only originals are never modified. The
+single web worker serializes writes; readers only see published directories.
+"""
+from contextlib import closing
+from datetime import datetime
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import sqlite3
+from threading import Lock
+import time
+
+from .library import CARD, number, project, safe_file, string
+
+BASE = 10**12
+CHUNK = 4 * 1024**2
+RESERVE = 20 * 1024**3
+MOVIES = {'.mov', '.mp4', '.m4v'}
+PHOTOS = {'.heif', '.heic', '.jpeg', '.jpg', '.png', '.gif', '.webp', '.dng',
+          '.avif', '.tif', '.tiff', '.bmp'}
+DIGEST = re.compile('[a-f0-9]{64}')
+
+
+class TransferError(Exception):
+    def __init__(self, status, reason):
+        self.status = status
+        super().__init__(reason)
+
+
+def digest(value):
+    if not isinstance(value, str) or not DIGEST.fullmatch(value):
+        raise ValueError('digest')
+    return value
+
+
+def manifest(data):
+    files = data.get('files')
+    if not isinstance(files, list) or not 1 <= len(files) <= 2:
+        raise ValueError('resources')
+    parts = {}
+    for entry in files:
+        if not isinstance(entry, dict):
+            raise ValueError('resource')
+        role = string(entry, 'role')
+        filename = string(entry, 'filename', 250)
+        ext = Path(filename).suffix.lower()
+        if (role not in ('main', 'motion') or role in parts or not filename
+                or any(c in filename for c in '/\\:*?"<>|') or filename.startswith('.')
+                or ext not in (MOVIES | PHOTOS if role == 'main' else {'.mov'})):
+            raise ValueError('role or filename')
+        parts[role] = dict(filename=filename, ext=ext, size=number(entry.get('size'), 1, 128 * 1024**3),
+                           sha256=digest(string(entry, 'sha256', 64).lower()))
+    if 'main' not in parts or ('motion' in parts and parts['main']['ext'] in MOVIES):
+        raise ValueError('Live Photo needs one still')
+    # PhotoKit identifiers, export names and dates can change between devices.
+    key = [(name, p['size'], p['sha256']) for name, p in sorted(parts.items())]
+    uid = hashlib.sha256(json.dumps(key).encode()).hexdigest()
+    captured = string(data, 'captured_at', 40) if data.get('captured_at') else ''
+    if captured:
+        captured = datetime.fromisoformat(captured).isoformat(timespec='seconds')
+    return uid, dict(parts=parts, captured_at=captured)
+
+
+def check_space(folder, amount):
+    if shutil.disk_usage(folder).free < RESERVE + amount:
+        raise TransferError(507, 'disk_space')
+
+
+def sync_dir(folder):
+    if os.name == 'posix':
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def read_resource(path):
+    """Only decode camera media. Never feed an arbitrary playlist to FFmpeg."""
+    from fotoarchive.media import read_media
+    from PIL import Image
+    if path.suffix in MOVIES:
+        import av
+        with path.open('rb') as stream:
+            if stream.read(8)[4:] not in (b'ftyp', b'wide', b'mdat', b'moov', b'free'):
+                raise ValueError('movie')
+            stream.seek(0)
+            with av.open(stream, format='mov', options={'enable_drefs': '0'}) as container:
+                video = next(iter(container.streams.video))
+                if not 0 < video.width * video.height <= 64_000_000:
+                    raise ValueError('frame size')
+    elif path.suffix == '.dng':
+        with path.open('rb') as stream:
+            if stream.read(4) not in (b'II*\0', b'MM\0*'):
+                raise ValueError('raw')
+    else:
+        with Image.open(path, formats=('JPEG', 'PNG', 'GIF', 'WEBP', 'BMP', 'HEIF', 'TIFF', 'AVIF')) as image:
+            if image.width * image.height > 100_000_000:
+                raise ValueError('image size')
+            if Image.registered_extensions().get(path.suffix) != image.format:
+                raise ValueError('image format')
+    return read_media(path)
+
+
+class PhoneInbox:
+    def __init__(self, root):
+        self.root = Path(root)
+        self.database = self.root / 'imports.sqlite3'
+        self.writer = Lock()
+        self.init_lock = Lock()
+        self.initialized = False
+        self.video_locks = [Lock() for _ in range(8)]
+
+    def _open(self):
+        if not self.initialized:
+            with self.init_lock:
+                if not self.initialized:
+                    self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    with closing(sqlite3.connect(self.database)) as db:
+                        db.executescript('''
+                            PRAGMA journal_mode=WAL;
+                            CREATE TABLE IF NOT EXISTS imports(
+                                id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE,
+                                spec TEXT NOT NULL, updated INTEGER NOT NULL, item TEXT);
+                            CREATE INDEX IF NOT EXISTS available ON imports(id) WHERE item IS NOT NULL;
+                            CREATE INDEX IF NOT EXISTS pending ON imports(updated) WHERE item IS NULL;
+                        ''')
+                    self.initialized = True
+        db = sqlite3.connect(self.database, isolation_level=None)
+        db.row_factory = sqlite3.Row
+        return db
+
+    def _folder(self, uid, ready):
+        return self.root / ('originals' if ready else 'partial') / uid[:2] / uid
+
+    @staticmethod
+    def _lookup(db, uid):
+        row = db.execute('SELECT * FROM imports WHERE uid=?', (digest(uid),)).fetchone()
+        if not row:
+            raise FileNotFoundError
+        return row
+
+    def _published(self, db, row):
+        if row['item']:
+            return json.loads(row['item'])
+        # Recovery after a crash between atomic rename and SQLite commit.
+        final = self._folder(row['uid'], True)
+        if final.is_dir():
+            item = json.loads((final / 'item.json').read_text(encoding='utf-8'))
+            self._publish(db, row['uid'], item)
+            return item
+
+    @staticmethod
+    def _publish(db, uid, item):
+        db.execute('UPDATE imports SET item=?,updated=? WHERE uid=?',
+                   (json.dumps(item), int(time.time()), uid))
+
+    def _expire(self, db):
+        # Only unfinished parts can expire. Never remove a published original.
+        for row in db.execute('SELECT * FROM imports WHERE item IS NULL AND updated<? LIMIT 16',
+                              (int(time.time()) - 30 * 86400,)).fetchall():
+            if self._published(db, row):
+                continue
+            stage = self._folder(row['uid'], False)
+            if stage.is_dir():
+                shutil.rmtree(stage)
+            db.execute('DELETE FROM imports WHERE uid=? AND item IS NULL', (row['uid'],))
+
+    def begin(self, data):
+        uid, spec = manifest(data)
+        with self.writer, closing(self._open()) as db:
+            row = db.execute('SELECT * FROM imports WHERE uid=?', (uid,)).fetchone()
+            if not row:
+                self._expire(db)
+                if db.execute('SELECT count(*) FROM imports WHERE item IS NULL').fetchone()[0] >= 1024:
+                    raise TransferError(429, 'pending_limit')
+                check_space(self.root, sum(p['size'] for p in spec['parts'].values()))
+                db.execute('INSERT INTO imports(uid,spec,updated) VALUES(?,?,?)',
+                           (uid, json.dumps(spec), int(time.time())))
+                row = self._lookup(db, uid)
+            done = self._published(db, row)
+            folder = self._folder(uid, bool(done))
+            if not done:
+                folder.mkdir(parents=True, exist_ok=True)
+                # If validation rejected a mislabeled file, a new begin with
+                # its correct extension can reuse the already verified bytes.
+                prior = json.loads(row['spec'])
+                for role, part in prior['parts'].items():
+                    old = folder / (role + part['ext'])
+                    new = folder / (role + spec['parts'][role]['ext'])
+                    if old != new and old.is_file():
+                        old.rename(new)
+                db.execute('UPDATE imports SET updated=?,spec=? WHERE uid=?',
+                           (int(time.time()), json.dumps(spec), uid))
+                row = self._lookup(db, uid)
+            offsets = {}
+            for role, part in json.loads(row['spec'])['parts'].items():
+                path = folder / (role + part['ext'])
+                size = path.stat().st_size if path.is_file() else 0
+                if size > part['size'] or (done and size != part['size']):
+                    raise TransferError(409, 'inconsistent_storage')
+                offsets[role] = size
+            return dict(upload_id=uid, complete=bool(done), offsets=offsets, chunk_size=CHUNK)
+
+    def chunk(self, uid, role, offset, data):
+        if not 0 < len(data) <= CHUNK:
+            raise TransferError(413, 'chunk_size')
+        number(offset, 0)
+        with self.writer, closing(self._open()) as db:
+            row = self._lookup(db, uid)
+            part = json.loads(row['spec'])['parts'].get(role)
+            if not part or self._published(db, row) or offset + len(data) > part['size']:
+                raise TransferError(409, 'check_offset')
+            path = self._folder(uid, False) / (role + part['ext'])
+            check_space(self.root, len(data))
+            with path.open('ab') as stream:
+                if stream.tell() != offset:
+                    raise TransferError(409, 'check_offset')
+                stream.write(data)
+                stream.flush()
+                if stream.tell() == part['size']:
+                    os.fsync(stream.fileno())
+            db.execute('UPDATE imports SET updated=? WHERE uid=?', (int(time.time()), uid))
+            return dict(offset=offset + len(data))
+
+    def finish(self, uid):
+        with self.writer, closing(self._open()) as db:
+            row = self._lookup(db, uid)
+            item = self._published(db, row)
+            if not item:
+                item = self._verify(row)
+                self._publish(db, uid, item)
+            return dict(id=item['id'], complete=True)
+
+    def _verify(self, row):
+        spec = json.loads(row['spec'])
+        uid, parts = row['uid'], spec['parts']
+        stage, final = self._folder(uid, False), self._folder(uid, True)
+        paths = {role: stage / (role + p['ext']) for role, p in parts.items()}
+        for name, path in paths.items():
+            if not path.is_file() or path.stat().st_size != parts[name]['size']:
+                raise TransferError(409, 'incomplete')
+        check_space(self.root, 16 * 1024**2)
+        for name, path in paths.items():
+            with path.open('rb') as stream:
+                actual = hashlib.file_digest(stream, 'sha256').hexdigest()
+            if actual != parts[name]['sha256']:
+                path.unlink()
+                raise TransferError(422, 'checksum')
+        main = parts['main']
+        video = main['ext'] in MOVIES
+        try:
+            if 'motion' in parts:
+                motion, poster = read_resource(paths['motion'])
+                poster.close()
+                if motion['duration_ms'] > 60000:
+                    raise ValueError('motion too long')
+            meta, poster = read_resource(paths['main'])
+        except Exception as exc:
+            if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EIO):
+                raise
+            raise TransferError(422, 'unreadable_media') from exc
+        with poster:
+            for name, side in [('preview', 2560), ('thumb', 448)]:
+                poster.thumbnail((side, side))
+                with (stage / (name + '.jpg')).open('wb') as stream:
+                    poster.save(stream, format='JPEG', quality=89)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+        aid = BASE + 2 * row['id']
+        item = dict(id=aid, version=1, folder='С iPhone', filename=main['filename'],
+                    extension=main['ext'], media_kind='video' if video else 'photo',
+                    width=meta['width'], height=meta['height'], size=main['size'],
+                    captured_at=meta.get('captured_at') or (spec['captured_at'] if video else None),
+                    duration_ms=meta.get('duration_ms') or 0, camera=meta.get('camera') or '',
+                    timestamp_ms=0, stack_count=1, stack_expanded=False)
+        if 'motion' in parts:
+            item.update(live_id=aid+1, live_version=1, live_filename=parts['motion']['filename'])
+        with (stage / 'item.json').open('w', encoding='utf-8') as stream:
+            json.dump(item, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+        sync_dir(stage)
+        final.parent.mkdir(parents=True, exist_ok=True)
+        stage.rename(final)
+        sync_dir(final.parent)
+        return item
+
+    def page(self, offset, limit):
+        number(offset, 0, 10000000)
+        number(limit, 1, 200)
+        with closing(self._open()) as db:
+            db.execute('BEGIN')
+            total = db.execute('SELECT count(*) FROM imports WHERE item IS NOT NULL').fetchone()[0]
+            rows = db.execute('SELECT item FROM imports WHERE item IS NOT NULL ORDER BY id DESC LIMIT ? OFFSET ?',
+                              (limit, offset))
+            items = [project(json.loads(r[0]), CARD + ('live_filename',)) for r in rows]
+        return dict(items=items, total=total, files=total, more=offset + len(items) < total, offset=offset)
+
+    def get(self, kind, asset_id, version):
+        index, motion = divmod(asset_id - BASE, 2)
+        if version != 1 or index < 1:
+            raise FileNotFoundError
+        with closing(self._open()) as db:
+            row = db.execute('SELECT * FROM imports WHERE id=? AND item IS NOT NULL', (index,)).fetchone()
+        if not row:
+            raise FileNotFoundError
+        folder = self._folder(row['uid'], True)
+        role = 'motion' if motion else 'main'
+        part = json.loads(row['spec'])['parts'].get(role)
+        if not part:
+            raise FileNotFoundError
+        item = json.loads(row['item'])
+        if kind == 'details' and not motion:
+            return {k: v for k, v in item.items() if v is not None} | {'faces': []}
+        if kind in ('thumb', 'preview') and not motion:
+            return safe_file(folder / (kind + '.jpg'), folder, {'.jpg'})
+        path = safe_file(folder / (role + part['ext']), folder, MOVIES | PHOTOS)
+        st = path.stat()
+        if st.st_size != part['size']:
+            raise FileNotFoundError
+        if kind == 'original':
+            return path, part['filename']
+        if kind == 'video' and part['ext'] in MOVIES:
+            return path
+        if motion and kind in ('live', 'hover'):
+            from .live_preview import preview
+            info = dict(id=asset_id, version=version, mtime_ns=st.st_mtime_ns, size=st.st_size)
+            with self.video_locks[asset_id % len(self.video_locks)]:
+                target = self.root / 'live'
+                return safe_file(preview(path, info, target, small=kind == 'hover'), target, {'.mp4'})
+        raise FileNotFoundError

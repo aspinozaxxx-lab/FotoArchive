@@ -1,5 +1,6 @@
 """HTTPS for one local FotoArchive account. Bind only loopback and the selected LAN IP."""
 import asyncio
+import errno
 from collections import defaultdict, deque, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
@@ -21,7 +22,7 @@ from argon2.exceptions import VerificationError
 from fotoarchive.config import Settings
 from . import CONFIG, RUNTIME
 from .library import Library, Files, save_selection, string
-from . import download, people
+from . import download, people, phone
 from .maps import Maps
 
 PORT = 8743
@@ -144,6 +145,9 @@ def create_app(account,cfg):
     search = ThreadPoolExecutor(1,thread_name_prefix='search')
     media = ThreadPoolExecutor(4,thread_name_prefix='files')
     images = ThreadPoolExecutor(2,thread_name_prefix='decode')
+    inbox = phone.PhoneInbox(cfg.data_dir / 'phone-inbox')
+    imports = ThreadPoolExecutor(1,thread_name_prefix='phone')
+    uploads = asyncio.Semaphore(3)
     waiting = asyncio.Semaphore(80)
 
     @web.middleware
@@ -152,8 +156,10 @@ def create_app(account,cfg):
         allowed = peer.is_loopback or peer in lan or any(peer in net for net in additional)
         if not request.secure or not allowed or request.host.lower() not in hosts:
             raise web.HTTPForbidden()
-        if request.method=='POST' and (request.headers.get('Origin')!='https://'+request.host
-                or request.content_type!='application/json' or request.headers.get('X-FotoArchive')!='1'):
+        mime = {'POST':'application/json','PUT':'application/octet-stream'}.get(request.method)
+        if mime and (request.headers.get('Origin')!='https://'+request.host
+                or request.content_type!=mime or request.headers.get('X-FotoArchive')!='1'
+                or request.headers.get('Content-Encoding','identity')!='identity'):
             raise web.HTTPForbidden()
         if request.path not in public and request.path!='/api/login' and not sessions.valid(request.cookies.get(COOKIE)):
             raise web.HTTPUnauthorized()
@@ -168,6 +174,13 @@ def create_app(account,cfg):
             raise web.HTTPNotFound()
         except people.PersonChanged:
             raise web.HTTPConflict()
+        except phone.TransferError as exc:
+            return web.json_response({'error':str(exc)},status=exc.status)
+        except OSError as exc:
+            if exc.errno in (errno.ENOSPC,errno.EDQUOT):
+                raise web.HTTPInsufficientStorage()
+            LOG.error('I/O failed (%s)',type(exc).__name__)
+            raise web.HTTPServiceUnavailable()
         except (ValueError,OverflowError):
             raise web.HTTPBadRequest()
         except Exception as exc:
@@ -251,18 +264,47 @@ def create_app(account,cfg):
         path = await asyncio.get_running_loop().run_in_executor(media,files.portrait,request.match_info['face'])
         return MediaResponse(path,headers={'Content-Type':'image/webp'})
 
+    async def phone_page(request):
+        offset = int(request.query.get('offset','0'))
+        limit = int(request.query.get('limit','72'))
+        result = await asyncio.get_running_loop().run_in_executor(media,inbox.page,offset,limit)
+        return web.json_response(result)
+
+    async def transfer(request):
+        if uploads.locked():
+            raise web.HTTPTooManyRequests(headers={'Retry-After':'2'})
+        async with uploads:
+            if request.method=='PUT':
+                length = request.content_length
+                if length is None or length==0:
+                    raise web.HTTPLengthRequired()
+                if length>phone.CHUNK:
+                    raise web.HTTPRequestEntityTooLarge(max_size=phone.CHUNK,actual_size=length)
+                offset = int(request.query.get('offset','-1'))
+                async with asyncio.timeout(90):
+                    chunk = await request.content.readexactly(length)
+                fn = partial(inbox.chunk,request.match_info['uid'],request.match_info['role'],offset,chunk)
+            else:
+                data = await body(request)
+                fn = (partial(inbox.begin,data) if request.path.endswith('/begin') else
+                      partial(inbox.finish,data.get('upload_id')))
+            result = await asyncio.get_running_loop().run_in_executor(imports,fn)
+            return web.json_response(result)
+
     async def serve(request):
         args = request.match_info
         kind = args['kind']
         pool = images if kind in ('preview','live','hover') else media
         asset_id,version = int(args['id']),int(args['version'])
-        result = await asyncio.get_running_loop().run_in_executor(pool,files.get,kind,asset_id,version)
+        source = inbox if asset_id>=phone.BASE else files
+        result = await asyncio.get_running_loop().run_in_executor(pool,source.get,kind,asset_id,version)
         if kind=='details':
             return web.json_response(result)
         # Read exactly the validated file, never a sibling with a precompressed suffix.
         if kind=='original':
+            result,name = result if source is inbox else (result,result.name)
             extra = {'Content-Type':'application/octet-stream',
-                     'Content-Disposition':"attachment; filename*=UTF-8''"+quote(result.name)}
+                     'Content-Disposition':"attachment; filename*=UTF-8''"+quote(name)}
         elif kind in ('video','live','hover'):
             extra = {'Content-Type':{'.mp4':'video/mp4','.m4v':'video/mp4','.mov':'video/mp4',
                      '.webm':'video/webm','.mkv':'video/x-matroska','.avi':'video/x-msvideo'}.get(
@@ -282,7 +324,7 @@ def create_app(account,cfg):
         await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)
         maps.close()
-        for pool in (views,media,images,search,navigation,cartography,exports):
+        for pool in (views,media,images,search,navigation,cartography,exports,imports):
             pool.shutdown(cancel_futures=True)
 
     app = web.Application(client_max_size=65536,middlewares=[gate])
@@ -292,6 +334,10 @@ def create_app(account,cfg):
         app.router.add_get(route,static)
     app.router.add_post('/api/login',sessions.login)
     app.router.add_post('/api/logout',sessions.logout)
+    app.router.add_get('/api/phone',phone_page)
+    app.router.add_post('/api/phone/begin',transfer)
+    app.router.add_post('/api/phone/finish',transfer)
+    app.router.add_put(r'/api/phone/chunk/{uid:[a-f0-9]{64}}/{role:main|motion}',transfer)
     app.router.add_get('/api/{name:me|status|navigation}',api)
     app.router.add_post('/api/{name:page|collect|counts|person|save-person|suggestions}',api)
     app.router.add_get(r'/media/{kind:thumb|preview|details|original|video|live|hover}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)

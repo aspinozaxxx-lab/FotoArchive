@@ -1,0 +1,187 @@
+"""No LAN traffic, real credentials or user media required."""
+import asyncio
+from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
+from io import BytesIO
+import json
+import secrets
+import ssl
+import sqlite3
+
+import pytest
+from PIL import Image
+
+import webapp
+from webapp import phone
+from test_media_formats import make_video
+from test_workspace_v07 import catalog
+
+
+def photo(fmt='JPEG'):
+    buffer = BytesIO()
+    exif = Image.Exif()
+    exif[36867] = '2002:03:04 05:06:07'
+    exif[274] = 6
+    Image.new('RGB', (160, 110), '#617bc0').save(buffer, fmt, exif=exif)
+    return buffer.getvalue()
+
+
+def resource(data, name='В парке.JPG', role='main'):
+    return dict(filename=name, size=len(data), sha256=sha256(data).hexdigest(), role=role)
+
+
+@pytest.fixture
+def inbox(tmp_path, monkeypatch):
+    monkeypatch.setattr(phone, 'RESERVE', 0)
+    return phone.PhoneInbox(tmp_path / 'phone')
+
+
+def test_validation_and_reserve(inbox, monkeypatch):
+    good = resource(photo())
+    for bad in [None, [], [None], [good,good], [good | {'role':'motion'}],
+                [good | {'size':True}], [good | {'sha256':'../'}],
+                [good,good | {'role':'motion'}], [good | {'filename':'../private.jpg'}],
+                [good | {'filename':r'C:\other.jpg'}], [good | {'filename':'other.py'}]]:
+        with pytest.raises(ValueError):
+            inbox.begin(dict(files=bad))
+    monkeypatch.setattr(phone, 'RESERVE', 2**65)
+    with pytest.raises(phone.TransferError) as err:
+        inbox.begin(dict(files=[good]))
+    assert err.value.status == 507
+    assert inbox.page(0, 5)['total'] == 0
+
+
+def test_bad_chunk_recovery_publish_and_replay(inbox):
+    image = photo()
+    spec = dict(files=[resource(image)], captured_at='2024-01-01T04:05:06')
+    uid = inbox.begin(spec)['upload_id']
+    inbox.chunk(uid, 'main', 0, bytes(len(image)))
+    with pytest.raises(phone.TransferError, match='checksum'):
+        inbox.finish(uid)
+    assert inbox.begin(spec)['offsets'] == {'main':0}
+    assert inbox.chunk(uid, 'main', 0, image[:101])['offset'] == 101
+    again = phone.PhoneInbox(inbox.root)
+    assert again.begin(spec)['offsets'] == {'main':101}
+    with pytest.raises(phone.TransferError, match='check_offset'):
+        again.chunk(uid, 'main', 0, image[:101])
+    with pytest.raises(phone.TransferError, match='incomplete'):
+        again.finish(uid)
+    again.chunk(uid, 'main', 101, image[101:])
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        ids = list(pool.map(again.finish, [uid]*3))
+    assert ids[0] == ids[1] == ids[2]
+    aid = ids[0]['id']
+    assert again.begin(dict(files=[resource(image,'copy.jpeg')]))['complete']
+    page = again.page(0, 10)
+    assert page['total'] == page['files'] == 1
+    assert page['items'][0]['captured_at'] == '2002-03-04T05:06:07'
+    assert page['items'][0]['width'] == 110
+    with sqlite3.connect(again.database) as db:
+        db.execute('UPDATE imports SET item=NULL')
+    db.close()
+    assert inbox.begin(spec)['complete']  # crash between rename and commit
+    assert inbox.get('original', aid, 1)[0].read_bytes() == image
+    with pytest.raises(FileNotFoundError):
+        inbox.get('original', aid, 2)
+    with pytest.raises(FileNotFoundError):
+        inbox.get('video', aid, 1)
+    with pytest.raises(phone.TransferError):
+        inbox.chunk(uid, 'main', 0, b'x')
+
+
+def test_video_pagination_and_invalid_media(inbox, tmp_path):
+    for bad, filename in [(b'#EXTM3U\nfile:///tmp/x', 'bad.mov'), (b'bad', 'bad.jpg'), (photo(), 'bad.heic')]:
+        uid = inbox.begin(dict(files=[resource(bad,filename)]))['upload_id']
+        inbox.chunk(uid, 'main', 0, bad)
+        with pytest.raises(phone.TransferError, match='unreadable_media'):
+            inbox.finish(uid)
+    # A bad extension must not permanently poison a later retry as a JPEG.
+    movie = make_video(tmp_path / 'x.mov', 2).read_bytes()
+    assert inbox.begin(dict(files=[resource(photo())]))['offsets']['main'] == len(photo())
+    inbox.finish(inbox.begin(dict(files=[resource(photo())]))['upload_id'])
+    for data, name in [(movie,'clip.MOV'), (photo('PNG'),'a.PNG')]:
+        uid = inbox.begin(dict(files=[resource(data,name)]))['upload_id']
+        inbox.chunk(uid, 'main', 0, data)
+        inbox.finish(uid)
+    assert inbox.page(0,1)['more']
+    page = inbox.page(1,1)
+    assert page['more'] and page['total'] == 3
+    assert not inbox.page(2,1)['more']
+    card = page['items'][0]
+    assert card['duration_ms'] == 2000 and card['media_kind'] == 'video'
+    assert inbox.get('video',card['id'],1).read_bytes() == movie
+
+
+def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
+    pytest.importorskip('aiohttp')
+    from aiohttp import web, ClientSession, CookieJar
+    from webapp.server import context, create_app
+    from webapp.setup import configure
+    folder = tmp_path / 'keys'
+    pw = secrets.token_urlsafe(24)
+    configure(folder,'192.168.11.20/24','user',pw)
+    cfg = json.loads((folder/'account.json').read_text())
+    movie = make_video(tmp_path / 'scene.mov', 2).read_bytes()
+    still = photo('HEIF')
+    spec = dict(files=[resource(still,'Парк.HEIC'), resource(movie,'Парк.MOV','motion')])
+
+    async def check():
+        runner = web.AppRunner(create_app(cfg,catalog.cfg))
+        await runner.setup()
+        site = web.TCPSite(runner,'127.0.0.1',0,ssl_context=context(folder))
+        await site.start()
+        base = 'https://127.0.0.1:'+str(runner.addresses[0][1])
+        host = '127.0.0.1:8743'
+        tls = ssl.create_default_context(cafile=str(folder/'server.pem'))
+        headers = {'Host':host, 'X-FotoArchive':'1','Origin':'https://'+host}
+        try:
+            async with ClientSession(base, headers=headers, cookie_jar=CookieJar(unsafe=True)) as c:
+                async def post(url, data):
+                    return await c.post('/api/'+url, json=data, ssl=tls)
+                async def get(url, **extra):
+                    return await c.get(url, ssl=tls, headers=extra)
+                async def put(role, data, offset=0, **extra):
+                    return await c.put(f'/api/phone/chunk/{uid}/{role}?offset={offset}',
+                                       data=data, ssl=tls, headers=extra)
+                assert (await get('/api/phone')).status == 401
+                assert (await post('phone/begin',spec)).status == 401
+                assert (await post('login',dict(user='user',password=pw))).status == 200
+                begin = await (await post('phone/begin',spec)).json()
+                assert begin['offsets'] == {'main':0,'motion':0}
+                uid = begin['upload_id']
+                key = dict(upload_id=uid)
+                assert (await put('main',still,Origin='https://invalid')).status == 403
+                assert (await put('main',still,**{'X-FotoArchive':'0'})).status == 403
+                assert (await put('main',still,**{'Content-Type':'text/plain'})).status == 403
+                assert (await put('main',bytes(phone.CHUNK+1))).status == 413
+                assert (await put('main',still)).status == 200
+                assert (await put('main',still)).status == 409
+                assert (await post('phone/finish',key)).status == 409
+                assert (await (await get('/api/phone')).json())['total'] == 0
+                assert (await put('motion',movie[:80])).status == 200
+                assert (await (await post('phone/begin',spec)).json())['offsets']['motion'] == 80
+                assert (await put('motion',movie[80:],80)).status == 200
+                finished = await post('phone/finish',key)
+                assert finished.status == 200, await finished.text()
+                aid = (await finished.json())['id']
+                page = await (await get('/api/phone?offset=0&limit=72')).json()
+                assert page['total'] == 1 and not page['more']
+                item = page['items'][0]
+                assert item['media_kind'] == 'photo' and item['live_id'] == aid+1
+                assert (await (await get(f'/media/details/{aid}/1')).json())['filename'] == 'Парк.HEIC'
+                for kind in ['thumb','preview']:
+                    result = await get(f'/media/{kind}/{aid}/1')
+                    assert result.status == 200 and result.content_type == 'image/jpeg'
+                original = await get(f'/media/original/{aid}/1')
+                assert await original.read() == still and '.HEIC' in original.headers['Content-Disposition']
+                assert await (await get(f'/media/original/{aid+1}/1')).read() == movie
+                part = await get(f'/media/video/{aid+1}/1', Range='bytes=8-99')
+                assert part.status == 206 and await part.read() == movie[8:100]
+                assert (await get(f'/media/live/{aid+1}/1')).status == 200
+                assert (await get(f'/media/hover/{aid+1}/1')).status == 200
+                assert (await get(f'/media/live/{aid}/1')).status == 404
+                assert (await post('logout',{})).status == 200
+                assert (await get(f'/media/original/{aid}/1')).status == 401
+        finally:
+            await runner.cleanup()
+    asyncio.run(check())
