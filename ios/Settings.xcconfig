@@ -1,0 +1,6 @@
+// The same checkout builds in CI and without any private configuration.
+PRODUCT_BUNDLE_IDENTIFIER = app.fotoarchive.mobile
+FA_SERVER =
+FA_ACCOUNT =
+FA_PIN =
+#include? "Local.xcconfig"
