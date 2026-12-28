@@ -51,12 +51,6 @@ struct Navigation: Decodable {
     let people, collections: [NamedItem]
     let folders: [Folder]
     let cameras, formats: [String]
-    var years: [(name: String, count: Int)] {
-        let groups = Dictionary(grouping: folders) { String($0.name.split(separator: "/").first ?? "") }
-        return groups.keys.sorted(by: >).filter { !$0.isEmpty }.map { name in
-            (name, groups[name, default: []].reduce(0) { $0 + $1.count })
-        }
-    }
 }
 struct Query: Equatable, Encodable {
     var q = "", media_kind = "", folder = "", collection_id = "", camera = "", `extension` = ""

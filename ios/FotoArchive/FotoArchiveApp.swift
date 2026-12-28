@@ -44,8 +44,8 @@ struct BrandMark: View {
             .foregroundStyle(.linearGradient(colors: [.white, .glacier], startPoint: .topLeading, endPoint: .bottomTrailing))
             .shadow(color: .glacier.opacity(0.42), radius: 22)
             .frame(width: 84, height: 84)
-            .background(.glacier.opacity(0.12), in: .rect(cornerRadius: 26))
-            .overlay(RoundedRectangle(cornerRadius: 26).stroke(.glacier.opacity(0.4), lineWidth: 1))
+            .background(Color.glacier.opacity(0.12), in: .rect(cornerRadius: 26))
+            .overlay(RoundedRectangle(cornerRadius: 26).stroke(Color.glacier.opacity(0.4), lineWidth: 1))
     }
 }
 @MainActor
