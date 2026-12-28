@@ -94,7 +94,7 @@ final class ArchiveAPI: @unchecked Sendable {
     let endpoint: Endpoint
     private let session: URLSession
     private let images = NSCache<NSString, UIImage>()
-    var expired: (@Sendable () -> Void)?
+    var expired: (@MainActor @Sendable () -> Void)?
     init(_ endpoint: Endpoint, protocolClasses: [AnyClass]? = nil) {
         self.endpoint = endpoint
         let config = URLSessionConfiguration.ephemeral
@@ -125,7 +125,9 @@ final class ArchiveAPI: @unchecked Sendable {
     }
     private func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
-        if http.statusCode == 401, response.url?.path != "/api/login" { expired?() }
+        if http.statusCode == 401, response.url?.path != "/api/login" {
+            Task { @MainActor in expired?() }
+        }
         guard (200...299).contains(http.statusCode) else { throw ArchiveError.status(http.statusCode) }
     }
     func data(_ request: URLRequest) async throws -> (Data, HTTPURLResponse) {

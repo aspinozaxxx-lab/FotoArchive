@@ -17,7 +17,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install loopback server dependencies
+        run: python3 -m pip install -q -r requirements-web.txt requests pmtiles pillow pillow-heif numpy
       - name: Build, test and launch
+        env:
+          FA_INTEGRATION: '1'
         working-directory: ios
         run: bash test.sh
       - name: Save clean simulator login screenshot

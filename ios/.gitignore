@@ -6,3 +6,4 @@ Local.xcconfig
 *.mobileprovision
 *.p12
 .build/
+FotoArchiveTests/Fixture.json

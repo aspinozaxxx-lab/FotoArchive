@@ -75,11 +75,9 @@ final class Account: ObservableObject {
             let _: ArchiveAccount = try await client.post("login", body)
             let _: ArchiveAccount = try await client.get("/api/me")
             client.expired = { [weak self, weak client] in
-                Task { @MainActor in
-                    guard let self, let client, self.api === client else { return }
-                    self.disconnect()
-                    self.message = "Время сеанса истекло. Войдите снова."
-                }
+                guard let self, let client, self.api === client else { return }
+                self.disconnect()
+                self.message = "Время сеанса истекло. Войдите снова."
             }
             let saved = UserDefaults.standard
             saved.set(address, forKey: "FAServer")
