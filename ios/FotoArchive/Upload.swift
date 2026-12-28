@@ -18,7 +18,7 @@ struct Receipt: Decodable {
 }
 struct NextOffset: Decodable { let offset: Int }
 struct Finish: Encodable { let upload_id: String }
-struct Published: Decodable { let complete: Bool; let id: Int }
+struct UploadConfirmation: Decodable { let complete: Bool; let id: Int }
 struct Material {
     let part: Part
     let file: URL
@@ -121,7 +121,7 @@ struct Upload {
                     sent += part.size
                 }
                 progress("Проверка оригинала", 1)
-                let result: Published = try await api.post("phone/finish", Finish(upload_id: state.upload_id), cellular: cellular)
+                let result: UploadConfirmation = try await api.post("phone/finish", Finish(upload_id: state.upload_id), cellular: cellular)
                 guard result.complete else { throw URLError(.badServerResponse) }
                 return true
             } catch ArchiveError.status(let status) where [409, 429, 502, 503, 504].contains(status) {

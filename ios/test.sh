@@ -24,4 +24,5 @@ xcrun simctl install "$sim" "$app"
 xcrun simctl launch "$sim" "$bid"
 sleep 3
 xcrun simctl io "$sim" screenshot "$dd/start.png"
+if [[ -n "${CI:-}" ]]; then cp "$dd/start.png" "$RUNNER_TEMP/FotoArchiveLogin.png"; fi
 echo "Launch screenshot in $dd/start.png"
