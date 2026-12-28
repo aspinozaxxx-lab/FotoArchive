@@ -57,6 +57,14 @@ final class Account: ObservableObject {
     @Published var address = ""
     @Published var pin = ""
     init() {
+        // A killed share sheet or a suspended PhotoKit export may leave a
+        // temporary copy behind. Never scan or touch the user's media library.
+        let temp = FileManager.default.temporaryDirectory
+        if let files = try? FileManager.default.contentsOfDirectory(at: temp, includingPropertiesForKeys: nil) {
+            for file in files where file.lastPathComponent.hasPrefix("FA-upload-") || file.lastPathComponent.hasPrefix("FA-share-") {
+                try? FileManager.default.removeItem(at: file)
+            }
+        }
         let saved = UserDefaults.standard
         func value(_ key: String) -> String {
             saved.string(forKey: key) ?? (Bundle.main.object(forInfoDictionaryKey: key) as? String ?? "")

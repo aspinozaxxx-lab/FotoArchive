@@ -16,8 +16,7 @@ echo "Testing $sim"
 if [[ "${FA_INTEGRATION:-0}" == 1 ]]; then
     ready="FotoArchiveTests/Fixture.json"
     [[ ! -e "$ready" ]] || { echo "Remove the previous test fixture before running"; exit 1; }
-    umask 077
-    PYTHONPATH=.. python3 fixture.py "$ready" &
+    (umask 077; export PYTHONPATH=..; exec python3 fixture.py "$ready") &
     pid=$!
     trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true; rm -f "$ready"' EXIT
     for i in {1..60}; do
@@ -31,12 +30,25 @@ dd=$(mktemp -d)
 build=(xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -quiet)
 "${build[@]}" -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build
 xcrun simctl boot "$sim" 2>/dev/null || xcrun simctl bootstatus "$sim" -b
-"${build[@]}" -destination "id=$sim" -parallel-testing-enabled NO -configuration Debug test
+"${build[@]}" -destination "id=$sim" -parallel-testing-enabled NO -configuration Debug -resultBundlePath "$dd/Tests.xcresult" test
+xcrun xcresulttool get test-results summary --path "$dd/Tests.xcresult" | python3 -c '
+import json, sys
+data=json.load(sys.stdin)
+print("Passed",data["passedTests"],"skipped",data["skippedTests"])
+assert data["passedTests"] >= int(sys.argv[1])' "$((2 + ${FA_INTEGRATION:-0}))"
 app="$dd/Build/Products/Debug-iphonesimulator/FotoArchive.app"
 bid=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+if [[ -n "${CI:-}" && "${FA_INTEGRATION:-0}" == 1 ]]; then
+    folder=$(xcrun simctl get_app_container "$sim" "$bid" data)
+    for screen in Login Gallery Viewer; do
+        sips --resampleWidth 460 "$folder/Documents/$screen.png" --out "$RUNNER_TEMP/FotoArchive$screen.png"
+    done
+fi
 xcrun simctl install "$sim" "$app"
-xcrun simctl launch "$sim" "$bid"
-sleep 3
+result=$(xcrun simctl launch --terminate-running-process "$sim" "$bid")
+echo "$result"
+sleep 14
+kill -0 "${result##* }"
 xcrun simctl io "$sim" screenshot "$dd/start.png"
-if [[ -n "${CI:-}" ]]; then cp "$dd/start.png" "$RUNNER_TEMP/FotoArchiveLogin.png"; fi
+if [[ -n "${CI:-}" ]]; then sips --resampleWidth 460 "$dd/start.png" --out "$RUNNER_TEMP/FotoArchiveLaunch.png"; fi
 echo "Launch screenshot in $dd/start.png"

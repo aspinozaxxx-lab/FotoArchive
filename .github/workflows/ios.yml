@@ -27,9 +27,9 @@ jobs:
           FA_INTEGRATION: '1'
         working-directory: ios
         run: bash test.sh
-      - name: Save clean simulator login screenshot
+      - name: Save simulator screenshots with synthetic data only
         uses: actions/upload-artifact@v4
         with:
-          name: FotoArchiveLogin
-          path: ${{ runner.temp }}/FotoArchiveLogin.png
+          name: FotoArchiveScreens
+          path: ${{ runner.temp }}/FotoArchive*.png
           retention-days: 2

@@ -1,5 +1,6 @@
 import XCTest
 import UIKit
+import SwiftUI
 @testable import FotoArchive
 
 final class SessionTests: XCTestCase {
@@ -53,6 +54,7 @@ final class SessionTests: XCTestCase {
         let first = try XCTUnwrap(gallery.rows.first)
         let thumb = try await api.image(first.path("thumb"))
         XCTAssertGreaterThan(thumb.size.width, 100)
+        try await renderScreens(api: api, gallery: gallery, item: first)
         let original = try await Exported.fetch(first, from: api)
         defer { original.clear() }
         let material = try Material.scan(file: original.files[0], name: first.filename, role: "main")
@@ -79,5 +81,31 @@ final class SessionTests: XCTestCase {
             _ = try await api.data(api.request(item.path("original")))
             XCTFail("Session still active after sign-out")
         } catch ArchiveError.status(401) {}
+    }
+
+    @MainActor
+    private func renderScreens(api: ArchiveAPI, gallery: Gallery, item: Asset) async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let overlay = UIWindow(windowScene: scene)
+        let account = Account()
+        account.address = ""; account.user = ""; account.pin = ""
+        let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        defer { overlay.isHidden = true }
+        @MainActor func capture<V: View>(_ root: V, file: String) async throws {
+            let host = UIHostingController(rootView: root.environmentObject(account).tint(.glacier)
+                .preferredColorScheme(.dark).environment(\.locale, Locale(identifier: "ru_RU")))
+            overlay.rootViewController = host
+            overlay.makeKeyAndVisible()
+            try await Task.sleep(for: .seconds(2))
+            let image = UIGraphicsImageRenderer(bounds: overlay.bounds).image { _ in
+                overlay.drawHierarchy(in: overlay.bounds, afterScreenUpdates: true)
+            }
+            let data = try XCTUnwrap(image.pngData())
+            XCTAssertGreaterThan(data.count, 10000)
+            try data.write(to: folder.appendingPathComponent(file))
+        }
+        try await capture(ZStack { Aurora(); LoginView() }, file: "Login.png")
+        try await capture(LibraryView(api: api), file: "Gallery.png")
+        try await capture(Viewer(gallery: gallery, item: item), file: "Viewer.png")
     }
 }
