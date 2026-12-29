@@ -2,7 +2,9 @@
 import argparse
 import hashlib
 import io
+import os
 import tarfile
+import tempfile
 from pathlib import Path
 import re
 import shlex
@@ -114,9 +116,9 @@ restore
 """
 
 
-def package():
+def package(root=ROOT, *, from_server=False):
     def git(*args):
-        return subprocess.check_output(['git', *args], cwd=ROOT)
+        return subprocess.check_output(['git', *args], cwd=root)
     rev = git('rev-parse', '--verify', 'HEAD^{commit}').decode().strip()
     if not re.fullmatch('[a-f0-9]{40}', rev):
         raise ValueError('commit')
@@ -126,7 +128,7 @@ def package():
                          r'requirements-web\.txt|deploy/web/(compose.yaml|Dockerfile|Dockerfile.dockerignore|requirements.txt))')
     if not all(allowed.fullmatch(p) for p in paths):
         raise ValueError('unexpected path in web distribution')
-    if git('status', '--porcelain', '--untracked-files=no', '--', *PATHS):
+    if not from_server and git('status', '--porcelain', '--untracked-files=no', '--', *PATHS):
         raise ValueError('Commit changes first')
     # Read the committed blobs directly. Git archive can apply platform-specific
     # checkout filters, including Windows CRLF conversion of the Dockerfile.
@@ -134,7 +136,7 @@ def package():
     if len(tree) != len(paths) or not all(row.startswith(b'100') for row in tree):
         raise ValueError('symlink, submodule or missing entry in distribution')
     blobs = b''.join(row.split()[2] + b'\n' for row in tree)
-    source = io.BytesIO(subprocess.check_output(['git', 'cat-file', '--batch'], input=blobs, cwd=ROOT))
+    source = io.BytesIO(subprocess.check_output(['git', 'cat-file', '--batch'], input=blobs, cwd=root))
     out = io.BytesIO()
     with tarfile.open(fileobj=out, mode='w') as archive:
         for row in tree:
@@ -149,12 +151,61 @@ def package():
     return rev, out.getvalue()
 
 
+def parse_operation(command):
+    match = re.fullmatch(r'fotoarchive (check|apply) ([a-f0-9]{40})', command)
+    if not match:
+        raise ValueError('Only FotoArchive check and apply are supported')
+    return match.groups()
+
+
+def incoming():
+    """Run only as a pinned, independently installed SSH forced command.
+
+    The key selects one of two operations and the expected branch tip. Neither
+    the shell program, the archive nor a git URL ever comes from the SSH client.
+    """
+    import fcntl
+    mode, expected = parse_operation(os.environ.get('SSH_ORIGINAL_COMMAND',''))
+    os.umask(0o077)
+    home = Path.home()
+    os.environ.clear()
+    os.environ.update(HOME=str(home), PATH='/usr/bin:/bin', LANG='C.UTF-8',
+                      GIT_TERMINAL_PROMPT='0', GIT_CONFIG_GLOBAL='/dev/null',
+                      GIT_CONFIG_NOSYSTEM='1', GIT_ALLOW_PROTOCOL='https')
+    parent = home / 'fotoarchive'
+    with (parent / '.source-check.lock').open('a') as lock, tempfile.TemporaryDirectory(dir=parent) as tmp:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        def git(*args):
+            return subprocess.check_output(['git', *args], cwd=tmp, stdin=subprocess.DEVNULL, timeout=90)
+        git('init','--quiet')
+        git('fetch','--quiet','--no-tags','--no-recurse-submodules','--depth=1',
+            'https://github.com/aspinozaxxx-lab/FotoArchive.git','refs/heads/codex/video-av-processing')
+        if git('rev-parse','FETCH_HEAD').decode().strip() != expected:
+            raise ValueError('The remote branch has changed. Check the commit before continuing.')
+        git('update-ref','HEAD',expected)
+        git('read-tree',expected)
+        sha, data = package(Path(tmp), from_server=True)
+        if sha != expected:
+            raise ValueError('Unexpected commit')
+        digest = hashlib.sha256(data).hexdigest()
+        return subprocess.run(['/bin/bash','-c',REMOTE,'web-release',sha,digest,mode],
+                              cwd=parent, input=data).returncode
+
+
 def main():
+    if sys.argv[1:] == ['--receive']:
+        try:
+            return incoming()
+        except ValueError as exc:
+            sys.exit(str(exc))
+        except (OSError,subprocess.SubprocessError):
+            sys.exit('Server source check failed')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('host', help='SSH destination or alias with a verified host key')
     parser.add_argument('--identity', type=Path)
     parser.add_argument('--known-hosts', type=Path)
     parser.add_argument('--apply', action='store_true', help='activate after successful preflight')
+    parser.add_argument('--restricted', action='store_true', help='use a check/apply-only SSH key')
     args = parser.parse_args()
     if not re.fullmatch(r'[\w.][\w.@-]*', args.host):
         parser.error('Invalid destination')
@@ -168,6 +219,8 @@ def main():
         cmd.extend(['-oHostKeyAlgorithms=ssh-ed25519', '-oUserKnownHostsFile="' + str(args.known_hosts.resolve()) + '"'])
     mode = 'apply' if args.apply else 'check'
     print(mode, rev, len(data), 'bytes', flush=True)
+    if args.restricted:
+        return subprocess.run(cmd + ['-T',args.host,'fotoarchive',mode,rev], stdin=subprocess.DEVNULL).returncode
     cmd.extend([args.host, shlex.join(['bash', '-c', REMOTE, 'web-release', rev, digest, mode])])
     return subprocess.run(cmd, input=data).returncode
 

@@ -56,9 +56,9 @@ case "${1:-check}" in
   server-check|deploy)
     : "${FOTOARCHIVE_SSH:?Set FOTOARCHIVE_SSH to a verified SSH alias}"
     if [[ "$1" == deploy ]]; then
-      .venv/bin/python scripts/deploy_web.py "$FOTOARCHIVE_SSH" --apply
+      .venv/bin/python scripts/deploy_web.py "$FOTOARCHIVE_SSH" --restricted --apply
     else
-      .venv/bin/python scripts/deploy_web.py "$FOTOARCHIVE_SSH"
+      .venv/bin/python scripts/deploy_web.py "$FOTOARCHIVE_SSH" --restricted
     fi
     ;;
   *)
