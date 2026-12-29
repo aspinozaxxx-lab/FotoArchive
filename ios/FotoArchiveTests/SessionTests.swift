@@ -1,10 +1,12 @@
 import XCTest
 import UIKit
 import SwiftUI
+import AVFoundation
+import Photos
 @testable import FotoArchive
 
 final class SessionTests: XCTestCase {
-    struct Fixture: Decodable { let pin, password: String }
+    struct Fixture: Decodable { let pin, password: String; let disposable: Bool }
 
     @MainActor
     func testRealHTTPSAndResumption() async throws {
@@ -50,7 +52,17 @@ final class SessionTests: XCTestCase {
         query.media_kind = "video"
         gallery.apply(query)
         await gallery.wait()
-        XCTAssertTrue(gallery.rows.isEmpty)
+        let video = try XCTUnwrap(gallery.rows.first)
+        XCTAssertTrue(video.isVideo)
+        let loader = PlaybackLoader(api: api, item: video)
+        let media = loader.makeAsset(id: video.id)
+        let duration = try await media.load(.duration)
+        XCTAssertEqual(duration.seconds, 3, accuracy: 0.1)
+        let generator = AVAssetImageGenerator(asset: media)
+        let result = try await generator.image(at: CMTime(seconds: 2, preferredTimescale: 600))
+        XCTAssertEqual(result.image.width, 480)
+        loader.stop()
+        print("test server video frame decoded")
         query.media_kind = "photo"
         query.folder = "2003"
         gallery.apply(query)
@@ -82,6 +94,39 @@ final class SessionTests: XCTestCase {
         let fileOnServer = try await Exported.fetch(item, from: api)
         defer { fileOnServer.clear() }
         XCTAssertEqual(try Data(contentsOf: fileOnServer.files[0]), bytes)
+        #if targetEnvironment(simulator)
+        // Only a throwaway CI simulator may add a new asset to Photos.
+        // Never enumerate a personal library, even when running locally.
+        if fixture.disposable {
+            let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            XCTAssertEqual(auth, .authorized)
+            if auth == .authorized {
+                let saved = try await fileOnServer.save(video: false)
+                let identifier = try XCTUnwrap(saved)
+                let fresh = try await upload.transfer(identifier) { _,_ in }
+                XCTAssertFalse(fresh, "PhotoKit must round-trip the exact original")
+                print("test server PhotoKit round trip OK")
+            }
+        }
+        #endif
+        let motion = try await Exported.fetch(video, from: api)
+        defer { motion.clear() }
+        let paired = try Material.scan(file: motion.files[0], name: "Pair.MOV", role: "motion")
+        let liveCreated = try await upload.push([material, paired], captured: nil) { _,_ in }
+        XCTAssertTrue(liveCreated)
+        let pairs: Page = try await api.get("/api/phone")
+        let live = try XCTUnwrap(pairs.items.first(where: { $0.isLive }))
+        let both = try await Exported.fetch(live, from: api)
+        defer { both.clear() }
+        XCTAssertEqual(both.files.count, 2)
+        XCTAssertEqual(try Data(contentsOf: both.files[0]), bytes)
+        XCTAssertEqual(try Data(contentsOf: both.files[1]), try Data(contentsOf: motion.files[0]))
+        let silent = PlaybackLoader(api: api, item: live)
+        let clip = silent.makeAsset(id: live.id)
+        let length = try await clip.load(.duration)
+        XCTAssertEqual(length.seconds, 3, accuracy: 0.2)
+        silent.stop()
+        print("test server Live pair OK")
         print("test server upload complete")
         let _: NoBody = try await api.post("logout", NoBody())
         do {
@@ -114,5 +159,6 @@ final class SessionTests: XCTestCase {
         try await capture(ZStack { Aurora(); LoginView() }, file: "Login.png")
         try await capture(LibraryView(api: api), file: "Gallery.png")
         try await capture(Viewer(gallery: gallery, item: item), file: "Viewer.png")
+        try await capture(TransferView(queue: TransferQueue(api: api), openInbox: {}), file: "Transfer.png")
     }
 }

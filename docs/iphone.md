@@ -41,7 +41,7 @@ FA_PIN =
 На Mac в каталоге `ios` команда `bash test.sh` собирает Release для физического аппарата без подписи, выполняет тесты в симуляторе и запускает приложение. Для сквозного теста используйте отдельное окружение с Python 3.12 и свободным портом 8743 на 127.0.0.1.
 
 ```bash
-python3 -m pip install -r ../requirements-web.txt requests pmtiles pillow pillow-heif numpy
+python3 -m pip install -r ../requirements-web.txt requests pmtiles pillow pillow-heif numpy av
 FA_INTEGRATION=1 bash test.sh
 ```
 

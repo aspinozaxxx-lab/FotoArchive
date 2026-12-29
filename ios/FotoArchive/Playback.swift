@@ -18,6 +18,12 @@ final class PlaybackLoader: NSObject, AVAssetResourceLoaderDelegate, @unchecked 
         let ext = item.isLive ? "mp4" : (item.filename as NSString).pathExtension
         type = UTType(filenameExtension: ext) ?? .mpeg4Movie
     }
+    func makeAsset(id: Int) -> AVURLAsset {
+        let url = URL(string: "fotoarchive://media/\(id)")!
+        let media = AVURLAsset(url: url)
+        media.resourceLoader.setDelegate(self, queue: queue)
+        return media
+    }
     func resourceLoader(_ loader: AVAssetResourceLoader, shouldWaitForLoadingOfRequestedResource request: AVAssetResourceLoadingRequest) -> Bool {
         let key = ObjectIdentifier(request)
         running[key] = Task { [weak self] in
@@ -97,8 +103,7 @@ struct Playback: View {
     private func start() {
         guard player == nil else { return }
         let source = PlaybackLoader(api: api, item: item)
-        let asset = AVURLAsset(url: URL(string: "fotoarchive://media/\(item.id)")!)
-        asset.resourceLoader.setDelegate(source, queue: source.queue)
+        let asset = source.makeAsset(id: item.id)
         let next = AVPlayerItem(asset: asset)
         next.preferredForwardBufferDuration = 8
         let p = AVQueuePlayer()

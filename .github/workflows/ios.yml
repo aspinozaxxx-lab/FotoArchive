@@ -21,7 +21,7 @@ jobs:
         with:
           python-version: '3.12'
       - name: Install loopback server dependencies
-        run: python3 -m pip install -q -r requirements-web.txt requests pmtiles pillow pillow-heif numpy
+        run: python3 -m pip install -q -r requirements-web.txt requests pmtiles pillow pillow-heif numpy av
       - name: Build, test and launch
         env:
           FA_INTEGRATION: '1'

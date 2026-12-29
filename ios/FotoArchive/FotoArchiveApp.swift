@@ -137,9 +137,12 @@ struct LoginView: View {
                             LabelField(icon: "server.rack") {
                                 TextField("Сервер с портом", text: $account.address).keyboardType(.URL)
                             }
-                            LabelField(icon: "checkmark.shield") {
-                                TextField("SHA-256 для своего сертификата", text: $account.pin, axis: .vertical)
-                                    .font(.system(.footnote, design: .monospaced))
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text("Отпечаток сертификата · SHA-256").font(.caption).foregroundStyle(.secondary)
+                                LabelField(icon: "checkmark.shield") {
+                                    TextField("Если сертификат самоподписанный", text: $account.pin)
+                                        .font(.footnote).textInputAutocapitalization(.characters)
+                                }
                             }
                         }
                     }

@@ -27,16 +27,21 @@ struct Exported: Identifiable {
             throw error
         }
     }
-    func save(video: Bool) async throws {
+    @discardableResult
+    func save(video: Bool) async throws -> String? {
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw ArchiveError.message("Откройте настройки iPhone и разрешите добавление в «Фото».")
         }
+        final class Saved: @unchecked Sendable { var id: String? }
+        let saved = Saved()
         try await PHPhotoLibrary.shared().performChanges {
             let request = PHAssetCreationRequest.forAsset()
             request.addResource(with: video ? .video : .photo, fileURL: files[0], options: nil)
             if files.count == 2 { request.addResource(with: .pairedVideo, fileURL: files[1], options: nil) }
+            saved.id = request.placeholderForCreatedAsset?.localIdentifier
         }
+        return saved.id
     }
 }
 

@@ -29,9 +29,17 @@ fi
 dd=$(mktemp -d)
 build=(xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -quiet)
 xcrun simctl boot "$sim" 2>/dev/null || xcrun simctl bootstatus "$sim" -b
+app="$dd/Build/Products/Debug-iphonesimulator/FotoArchive.app"
+"${build[@]}" -destination "id=$sim" -configuration Debug build-for-testing
+bid=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    xcrun simctl install "$sim" "$app"
+    xcrun simctl privacy "$sim" grant photos "$bid"
+    xcrun simctl privacy "$sim" grant photos-add "$bid"
+fi
 set +e
 xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -destination "id=$sim" \
-    -parallel-testing-enabled NO -configuration Debug -resultBundlePath "$dd/Tests.xcresult" test 2>&1 \
+    -parallel-testing-enabled NO -configuration Debug -resultBundlePath "$dd/Tests.xcresult" test-without-building 2>&1 \
     | grep -E '^Test Suite|^Test Case|[Ee]rror:|FAILED|failed|Fatal error|unexpected|signal|Executed|timed out|XCTAssert|TEST |test server|Test session'
 status=${PIPESTATUS[0]}
 set -e
@@ -44,11 +52,9 @@ import json, sys
 data=json.load(sys.stdin)
 print("Passed",data["passedTests"],"skipped",data["skippedTests"])
 assert data["passedTests"] >= int(sys.argv[1])' "$((2 + ${FA_INTEGRATION:-0}))"
-app="$dd/Build/Products/Debug-iphonesimulator/FotoArchive.app"
-bid=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
 if [[ -n "${CI:-}" && "${FA_INTEGRATION:-0}" == 1 ]]; then
     folder=$(xcrun simctl get_app_container "$sim" "$bid" data)
-    for screen in Login Gallery Viewer; do
+    for screen in Login Gallery Viewer Transfer; do
         sips --resampleWidth 460 "$folder/Documents/$screen.png" --out "$RUNNER_TEMP/FotoArchive$screen.png"
     done
 fi
