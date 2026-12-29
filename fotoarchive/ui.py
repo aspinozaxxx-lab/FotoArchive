@@ -832,7 +832,7 @@ class MainWindow(Workspace, QMainWindow):
             self.media_buttons[key] = button
             media.addWidget(button)
         self.sort_combo = QComboBox()
-        for label,key in [('Сначала новые','newest'),('Сначала старые','oldest'),('По имени','name'),('По добавлению','added')]:
+        for label,key in [('По дате · сначала новые','newest'),('По дате · сначала старые','oldest'),('По релевантности','relevance'),('По имени','name'),('По добавлению','added')]:
             self.sort_combo.addItem(label,key)
         self.sort_combo.setParent(body)
         self.sort_combo.hide()
@@ -1121,6 +1121,10 @@ class MainWindow(Workspace, QMainWindow):
         self.message.setText("Ищу фотографии…" if query or self.reference else "Обновляю список…")
         action = "search" if query else "browse"
         extra = {}
+        if not query and not self.reference and self.sort_combo.currentData() == 'relevance':
+            old = self.sort_combo.blockSignals(True)
+            self.sort_combo.setCurrentIndex(0)
+            self.sort_combo.blockSignals(old)
         if self.reference:
             action, key, value = self.reference
             extra[key] = value
@@ -1620,8 +1624,7 @@ class MainWindow(Workspace, QMainWindow):
             self.total = event["total"]
             self.semantic = event.get("semantic", False)
             self.mode = event.get("mode", "semantic" if self.semantic else "browse")
-            self.sort_combo.setEnabled(self.mode=='browse')
-            self.sort_button.setEnabled(self.mode=='browse')
+            self.sort_button.setToolTip('Сортировка · ' + self.sort_combo.currentText())
             if self.mode == "face":
                 for face in event.get("examples", []):
                     if face["id"] in self.face_examples:
@@ -1661,7 +1664,7 @@ class MainWindow(Workspace, QMainWindow):
                 self.request_map()
             self.message.setText("Проверяю условия на фотографиях. Неопределённые случаи будут показаны отдельно." if self.conditions else
                                  f"Фильтр человека: {len(self.face_examples)} примеров. Добавьте другой ракурс или нажмите «Уточнить фильтр». Совпадения могут быть неточными." if self.mode == "face" else
-                                 "Результаты упорядочены по близости к запросу. Дальние результаты могут не соответствовать смыслу." if self.semantic else
+                                 self.sort_combo.currentText() if self.semantic else
                                  "Дата съёмки берётся из EXIF. Нажмите на выделенное лицо в просмотре или справа для поиска человека.")
         elif kind == "verified":
             verdict = self.verdict_combo.currentData() or ""

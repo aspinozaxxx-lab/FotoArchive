@@ -44,96 +44,211 @@ struct CatalogPane: View {
     @Binding var confirm: Bool
     @State private var search = ""
     @State private var filters = false
-    @AppStorage("columns") var columns = 3
+    @State private var processing = false
+    @State private var map = false
+    @State private var choosing = false
+    @State private var collecting = false
+    @State private var marked: Set<Int> = []
+    @State private var export: NamedItem?
+    @AppStorage("catalogMode") private var mode = 0
+    @AppStorage("mosaic") private var mosaic = false
     @FocusState private var editing: Bool
-
+    private var order: Binding<Query> {
+        Binding(get:{ gallery.query },set:{ value in
+            var next = value; next.expanded = []
+            gallery.apply(next)
+        })
+    }
+    private var compact: Bool { mode == 1 && !gallery.phone && gallery.picking == nil }
     private func submit() {
         var next = gallery.query
         next.search(search)
         gallery.apply(next)
         editing = false
     }
-    private func reset() { search = ""; gallery.apply(Query()); editing = false }
+    private func reset() { search = ""; map = false; gallery.apply(Query()); editing = false }
     var body: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Text(gallery.phone ? "С iPhone" : "Фотоархив").font(.title2.bold())
-                if let count = gallery.files {
-                    Text(count, format: .number).font(.footnote.weight(.medium)).monospacedDigit()
-                        .foregroundStyle(Color.glacier)
-                }
-                Spacer()
-                Menu {
-                    Picker("Миниатюры в ряд", selection: $columns) {
-                        ForEach(2...6, id: \.self) { Text("\($0) в ряд").tag($0) }
-                    }
-                    Button("Обновить", systemImage: "arrow.clockwise") {
-                        gallery.apply(gallery.query)
-                        Task { await gallery.navigate() }
-                    }
-                    Button("Выйти", systemImage: "rectangle.portrait.and.arrow.right", role: .destructive) { confirm = true }
-                } label: { Image(systemName: "ellipsis.circle").font(.title3).padding(5) }
-                .accessibilityLabel("Настройки архива")
-            }.padding(.horizontal, 14)
+        VStack(spacing:5) {
+            header
             if !gallery.phone {
-                HStack(spacing: 8) {
-                    HStack {
-                        Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                        TextField("Поиск по смыслу", text: $search)
-                            .focused($editing).submitLabel(.search).onSubmit(submit)
-                        if !search.isEmpty {
-                            Button { search = ""; submit() } label: { Image(systemName: "xmark.circle.fill") }
-                                .accessibilityLabel("Очистить запрос")
-                        }
-                    }
-                    .padding(11).background(.white.opacity(0.08), in: .rect(cornerRadius: 14))
-                    Button { editing = false; filters = true } label: {
-                        Image(systemName: "slider.horizontal.3").font(.headline)
-                            .frame(width: 44, height: 42)
-                            .background(Color.glacier.opacity(gallery.query.filtersOn ? 0.30 : 0.09), in: .rect(cornerRadius: 14))
-                    }.accessibilityLabel("Фильтры")
-                }.padding(.horizontal, 12)
+                if !compact { searchBar }
+                if !compact || gallery.query.ranked || gallery.query.filtersOn { tags }
+            }
+            if choosing {
                 HStack {
-                    Picker("Показывать", selection: Binding(get: { gallery.query.media_kind }, set: { value in
-                        var next = gallery.query
-                        next.media_kind = value; next.expanded = []
-                        gallery.apply(next)
-                    })) {
-                        Text("Все").tag("")
-                        Text("Фото").tag("photo")
-                        Text("Видео").tag("video")
-                    }.pickerStyle(.segmented)
-                    if gallery.query.filtersOn || gallery.query.ranked {
-                        Button("Сбросить", action: reset).font(.subheadline)
-                    }
-                }.padding(.horizontal, 12)
-                if !scope.isEmpty {
-                    Text(scope).font(.caption).lineLimit(1).frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 15).foregroundStyle(Color.glacier)
+                    Text("Выбрано · \(marked.count) / 500").font(.caption.monospacedDigit())
+                    Spacer()
+                    Button("В подборку") { collecting = true }.disabled(marked.isEmpty)
+                    Button("Готово") { choosing = false; marked = [] }
+                }.padding(.horizontal,12)
+            }
+            GeometryReader { geo in
+                VStack(spacing:0) {
+                    if map { PlaceMap(gallery:gallery,shown:$map,filters:$filters,available:geo.size.height*0.76) }
+                    GridPage(gallery: gallery, mosaic:mosaic, choosing:choosing, marked:$marked)
                 }
             }
-            GridPage(gallery: gallery)
         }
         .background { Aurora() }
         .task { if gallery.nav == nil { await gallery.navigate() } }
-        .onChange(of: gallery.query.q) { _, value in search = value }
-        .sheet(isPresented: $filters) {
-            FilterView(gallery: gallery, query: gallery.query) { value in
+        .onChange(of:gallery.query) { previous,next in
+            search = next.q
+            if previous.expanded == next.expanded { marked = [] }
+        }
+        .sheet(isPresented:$filters) {
+            FilterView(gallery:gallery,query:gallery.query) { value in
                 search = value.q
                 gallery.apply(value)
             }
         }
-    }
-    var scope: String {
-        let q = gallery.query
-        var parts = [q.folder, q.camera, q.extension, q.date_from, q.date_to]
-        if q.unknown_date { parts.append("Дата неизвестна") }
-        if q.similar != 0 { parts.append("Похожие снимки") }
-        if let nav = gallery.nav {
-            parts += nav.people.filter { q.people.contains($0.id) }.map(\.name)
-            parts += nav.collections.filter { q.collection_id == $0.id }.map(\.name)
+        .sheet(item:$gallery.review) { draft in FaceReview(gallery:gallery,draft:draft) }
+        .sheet(isPresented:$collecting) {
+            CollectView(gallery:gallery,items:gallery.rows.filter { marked.contains($0.id) }) {
+                choosing = false; marked = []
+            }
         }
-        return parts.filter { !$0.isEmpty }.joined(separator: "  ·  ")
+        .sheet(item:$export) { album in AlbumExport(api:gallery.api,album:album) }
+        .sheet(isPresented:$processing) { ProcessingView(api:gallery.api) }
+        .onChange(of:gallery.selected) { old,new in
+            if !gallery.phone && mode == 2 && old != nil && new == nil { mode = 0 }
+        }
+    }
+    private var header: some View {
+        HStack(spacing:12) {
+            if gallery.phone { Text("С iPhone").font(.title3.bold()) }
+            else {
+                Menu {
+                    Button("Библиотека",systemImage:"books.vertical") { mode = 0 }
+                    Button("Световой стол",systemImage:"rectangle.grid.3x2") { mode = 1 }
+                    Button("Отбор",systemImage:"rectangle.stack.badge.checkmark") {
+                        if let first = gallery.rows.first(where:{ $0.id == gallery.anchor }) ?? gallery.rows.first {
+                            mode = 2; gallery.selected = first
+                        }
+                    }.disabled(gallery.rows.isEmpty)
+                } label: {
+                    HStack(spacing:4) {
+                        Text(compact ? "Световой стол" : mode == 2 ? "Отбор" : "Библиотека")
+                            .font(.headline).foregroundStyle(.white).lineLimit(1).minimumScaleFactor(0.75)
+                        Image(systemName:"chevron.down").font(.caption2.weight(.bold))
+                    }
+                }
+            }
+            if let count = gallery.files {
+                Text(count.formatted() + (gallery.query.ranked && gallery.more ? "+" : ""))
+                    .font(.caption.monospacedDigit()).foregroundStyle(Color.glacier)
+            }
+            Spacer(minLength:0)
+            if !gallery.phone {
+                Menu { SortOrder(query:order).pickerStyle(.inline) } label: {
+                    Image(systemName:gallery.query.sort == "relevance" ? "sparkles" : "arrow.up.arrow.down")
+                        .frame(minWidth:32,minHeight:38)
+                }.accessibilityLabel("Сортировка")
+                Button { if map { closeMap() } else { map = true } } label: {
+                    Image(systemName:map ? "map.fill":"map").frame(minWidth:30,minHeight:38)
+                }.accessibilityLabel("Места")
+            }
+            Menu {
+                if !gallery.phone {
+                    Button(choosing ? "Снять выделение" : "Выбрать снимки", systemImage:"checkmark.circle") {
+                        marked = []; choosing.toggle()
+                    }
+                    Button("Фильтры",systemImage:"slider.horizontal.3") { filters = true }
+                    if !gallery.query.ranked {
+                        Toggle("Стопки",isOn:order.stacks)
+                    }
+                    Menu("Скачать подборку",systemImage:"archivebox") {
+                        ForEach(gallery.nav?.collections ?? []) { album in
+                            Button(album.name+" · "+String(album.total ?? 0)) { export = album }
+                        }
+                    }.disabled(gallery.nav?.collections.isEmpty != false)
+                    Button("Обработка",systemImage:"chart.bar") { processing = true }
+                }
+                Toggle("Мозаика",isOn:$mosaic)
+                Button("Обновить",systemImage:"arrow.clockwise") {
+                    gallery.apply(gallery.query)
+                    Task { await gallery.navigate() }
+                }
+                Button("Выйти",systemImage:"rectangle.portrait.and.arrow.right",role:.destructive) { confirm = true }
+            } label: { Image(systemName:"ellipsis.circle").font(.title3).frame(width:36,height:38) }
+            .accessibilityLabel("Настройки архива")
+        }.padding(.horizontal,12)
+    }
+    private func closeMap() {
+        map = false
+        if !gallery.query.geo_bounds.isEmpty { var q = gallery.query; q.geo_bounds = ""; gallery.apply(q) }
+    }
+    private var searchBar: some View {
+        HStack(spacing:8) {
+            HStack {
+                Image(systemName:"magnifyingglass").foregroundStyle(.secondary)
+                TextField("Поиск по смыслу",text:$search)
+                    .focused($editing).submitLabel(.search).onSubmit(submit)
+                if !search.isEmpty {
+                    Button { search = ""; submit() } label: { Image(systemName:"xmark.circle.fill") }
+                        .accessibilityLabel("Очистить запрос")
+                }
+            }.padding(9).background(.white.opacity(0.08),in:.rect(cornerRadius:13))
+            Button { editing = false; filters = true } label: {
+                Image(systemName:"slider.horizontal.3").frame(width:44,height:38)
+                    .background(Color.glacier.opacity(gallery.query.filtersOn ? 0.30 : 0.09),in:.rect(cornerRadius:13))
+            }.accessibilityLabel("Фильтры")
+        }.padding(.horizontal,12)
+    }
+    @ViewBuilder private var tags: some View {
+        if !compact {
+            HStack {
+                Picker("Показывать", selection:order.media_kind) {
+                    Text("Все").tag("")
+                    Text("Фото").tag("photo")
+                    Text("Видео").tag("video")
+                }.pickerStyle(.segmented)
+                if gallery.query.filtersOn || gallery.query.ranked { Button("Сбросить",action:reset).font(.subheadline) }
+            }.padding(.horizontal,12)
+        }
+        let q = gallery.query
+        if q.filtersOn || q.ranked || gallery.picking != nil {
+            ScrollView(.horizontal,showsIndicators:false) {
+                HStack(spacing:8) {
+                    if gallery.picking != nil {
+                        Button("Выберите лицо · Вернуться к уточнению") { gallery.finishPicking() }
+                    } else {
+                        if !q.examples.isEmpty {
+                            Button { gallery.review = FaceDraft(yes:q.examples,no:q.rejected) } label: {
+                                HStack { FaceCrop(api:gallery.api,key:q.examples[0],side:24); Text("Уточнить · \(q.examples.count)") }
+                            }
+                            Button("Сбросить лицо",systemImage:"xmark") { gallery.filterFaces([]) }
+                        }
+                        ForEach((gallery.nav?.people ?? []).filter { q.people.contains($0.id) }) { person in
+                            Button(person.name + " · Уточнить") { Task { await gallery.editPerson(person.id) } }
+                            Button { var next = q; next.toggle(person.id); gallery.apply(next) } label: {
+                                Image(systemName:"xmark.circle.fill")
+                            }.accessibilityLabel("Снять фильтр · " + person.name)
+                        }
+                    }
+                    if q.similar != 0 { Button("Похожие кадры ×") { gallery.filterFaces([]) } }
+                    if let album = gallery.nav?.collections.first(where:{ $0.id==q.collection_id }) {
+                        Button("Скачать · " + album.name) { export = album }
+                    }
+                    ForEach(Array(labels.enumerated()),id:\.offset) { _,tag in
+                        Button(tag.0 + " ×") { tag.1() }
+                    }
+                    if compact { Button("Сбросить",action:reset) }
+                }.buttonStyle(.bordered).font(.caption).padding(.horizontal,12)
+            }.frame(height:36)
+        }
+    }
+    private var labels: [(String,() -> Void)] {
+        let q = gallery.query
+        var tags: [(String,() -> Void)] = []
+        let fields: [WritableKeyPath<Query,String>] = [\.folder,\.camera,\.extension,\.date_from,\.date_to,\.place,\.q]
+        for key in fields where !q[keyPath:key].isEmpty {
+            tags.append((q[keyPath:key], { var fresh = q; fresh[keyPath:key] = ""; gallery.apply(fresh) }))
+        }
+        if q.has_gps { tags.append(("С GPS",{ var fresh=q; fresh.has_gps=false; gallery.apply(fresh) })) }
+        if q.unknown_date { tags.append(("Без даты",{ var fresh=q; fresh.unknown_date=false; gallery.apply(fresh) })) }
+        if !q.geo_bounds.isEmpty { tags.append(("Область карты",closeMap)) }
+        if !q.collection_id.isEmpty { tags.append(("Выйти из подборки",{ var fresh=q; fresh.collection_id=""; gallery.apply(fresh) })) }
+        return tags
     }
 }
 
@@ -142,15 +257,26 @@ struct FilterView: View {
     @State var query: Query
     let choose: (Query) -> Void
     @Environment(\.dismiss) var dismiss
+    @State private var counts: Counts?
+    @State private var countsError = false
+    private var countQuery: Query {
+        var q = query
+        q.clearSearch(); q.normalize(); q.sort = "newest"
+        return q
+    }
     var body: some View {
         NavigationStack {
             Form {
                 Section {
                     NavigationLink {
-                        FolderPicker(folders: gallery.nav?.folders ?? [], selected: $query.folder)
+                        FolderPicker(folders: counts?.folders ?? gallery.nav?.folders ?? [], selected: $query.folder)
                     } label: {
                         LabeledContent("Папка", value: query.folder.isEmpty ? "Все" : query.folder)
                     }
+                    if let counts {
+                        Text("Фото · \(counts.media["photo"] ?? 0)    Видео · \(counts.media["video"] ?? 0)").font(.caption).foregroundStyle(.secondary)
+                    }
+                    if countsError { Text("Не удалось обновить счётчики папок").font(.caption).foregroundStyle(.orange) }
                     if let nav = gallery.nav {
                         Picker("Подборка", selection: $query.collection_id) {
                             Text("Все").tag("")
@@ -161,6 +287,7 @@ struct FilterView: View {
                 if let people = gallery.nav?.people, !people.isEmpty {
                     Section {
                         ForEach(people) { person in
+                            HStack {
                             Button {
                                 query.toggle(person.id)
                             } label: {
@@ -170,6 +297,14 @@ struct FilterView: View {
                                     Image(systemName: query.people.contains(person.id) ? "checkmark.circle.fill" : "circle")
                                 }
                             }.disabled(query.people.count >= 8 && !query.people.contains(person.id))
+                            Button("Уточнить") {
+                                dismiss()
+                                Task {
+                                    try? await Task.sleep(for:.milliseconds(400))
+                                    await gallery.editPerson(person.id)
+                                }
+                            }.font(.caption)
+                            }.buttonStyle(.borderless)
                         }
                         if query.people.count > 1 {
                             Picker("В кадре", selection: $query.any) {
@@ -183,8 +318,14 @@ struct FilterView: View {
                 Section("Дата съёмки") {
                     Toggle("Только без даты", isOn: $query.unknown_date)
                     if !query.unknown_date {
+                        if let bounds = gallery.nav?.bounds, bounds.count == 2,
+                           let first = DateRow.formatter.date(from:bounds[0] ?? ""),
+                           let last = DateRow.formatter.date(from:bounds[1] ?? ""), first < last {
+                            Timeline(query:$query,start:first,end:last,buckets:counts?.dates ?? gallery.nav?.dates ?? [])
+                        }
                         DateRow(name: "С", value: $query.date_from)
                         DateRow(name: "По", value: $query.date_to)
+                        Button("Все даты") { query.date_from = ""; query.date_to = "" }
                         if invalid { Text("Начало должно быть раньше конца периода.").foregroundStyle(.orange) }
                     }
                 }
@@ -199,19 +340,24 @@ struct FilterView: View {
                             ForEach(nav.formats, id: \.self) { Text($0.uppercased()).tag($0) }
                         }
                     }
-                    if !query.ranked {
-                        Toggle("Стопки", isOn: $query.stacks)
-                        Picker("Порядок", selection: $query.sort) {
-                            Text("Сначала новые").tag("newest")
-                            Text("Сначала старые").tag("oldest")
-                            Text("Имя файла").tag("name")
-                            Text("Добавление").tag("added")
-                        }
-                    }
+                    if !query.ranked { Toggle("Стопки", isOn: $query.stacks) }
+                    SortOrder(query:$query)
+                }
+                Section("Место") {
+                    TextField("Город или область",text:$query.place)
+                    Toggle("Только с координатами",isOn:$query.has_gps)
                 }
                 Button("Сбросить все фильтры") { query = Query() }
             }
             .navigationTitle("Фильтры").navigationBarTitleDisplayMode(.inline)
+            .task(id:countQuery) {
+                guard !invalid else { return }
+                do {
+                    try await Task.sleep(for:.milliseconds(220))
+                    let result: Counts = try await gallery.api.post("counts",countQuery)
+                    if !Task.isCancelled { counts = result; countsError = false }
+                } catch { if !Task.isCancelled { countsError = true } }
+            }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Отмена") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {

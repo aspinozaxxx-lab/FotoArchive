@@ -144,8 +144,11 @@ def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
                     return await c.put(f'/api/phone/chunk/{uid}/{role}?offset={offset}',
                                        data=data, ssl=tls, headers=extra)
                 assert (await get('/api/phone')).status == 401
+                assert (await post('phone/check',dict(items=[spec]))).status == 401
                 assert (await post('phone/begin',spec)).status == 401
                 assert (await post('login',dict(user='user',password=pw))).status == 200
+                assert (await post('phone/check',dict(items=[spec]*65))).status == 400
+                assert (await post('phone/check',dict(items=[dict(files=[])]))).status == 400
                 begin = await (await post('phone/begin',spec)).json()
                 assert begin['offsets'] == {'main':0,'motion':0}
                 uid = begin['upload_id']
@@ -158,6 +161,7 @@ def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
                 assert (await put('main',still)).status == 409
                 assert (await post('phone/finish',key)).status == 409
                 assert (await (await get('/api/phone')).json())['total'] == 0
+                assert (await (await post('phone/check',dict(items=[spec]))).json())['results'][0]!='inbox'
                 assert (await put('motion',movie[:80])).status == 200
                 assert (await (await post('phone/begin',spec)).json())['offsets']['motion'] == 80
                 assert (await put('motion',movie[80:],80)).status == 200
@@ -169,9 +173,13 @@ def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
                 item = page['items'][0]
                 assert item['media_kind'] == 'photo' and item['live_id'] == aid+1
                 assert (await (await get(f'/media/details/{aid}/1')).json())['filename'] == 'Парк.HEIC'
-                for kind in ['thumb','preview']:
+                assert (await (await post('phone/check',dict(items=[spec]))).json())=={'results':['inbox']}
+                assert (await (await post('phone/check',dict(items=[dict(files=[resource(movie)])]))).json())=={'results':['inbox']}
+                for kind in ['thumb','preview','tiny']:
                     result = await get(f'/media/{kind}/{aid}/1')
                     assert result.status == 200 and result.content_type == 'image/jpeg'
+                    if kind=='tiny':
+                        assert max(Image.open(BytesIO(await result.read())).size)<=88
                 original = await get(f'/media/original/{aid}/1')
                 assert await original.read() == still and '.HEIC' in original.headers['Content-Disposition']
                 assert await (await get(f'/media/original/{aid+1}/1')).read() == movie

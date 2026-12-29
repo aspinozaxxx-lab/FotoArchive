@@ -76,6 +76,9 @@ def test_web_faces_suggestions_multi_example_review_and_save(catalog,portable,mo
         query=dict(examples=[ids[0],ids[2]],rejected=[ids[1]])
         hits=app.page(query)['items']
         assert {a['id'] for a in hits}=={1,3,5,6}
+        assert [a['id'] for a in hits]==[3,1,6,5]
+        assert app.page(dict(**query,sort='relevance',limit=1))['items'][0]['id'] in (1,3)
+        assert [app.page(dict(**query,sort='newest',offset=i,limit=1))['items'][0]['id'] for i in range(4)]==[3,1,6,5]
         assert not catalog.db.execute('SELECT * FROM people').fetchone()
         saved=save_person(catalog.cfg,dict(name='Ирина',**query))
         assert person(catalog,saved['id'])==saved
@@ -115,6 +118,8 @@ def test_web_portable_snapshot_search_and_saved_views(catalog,monkeypatch):
         with pytest.raises(ValueError,match='pending'):
             export_snapshot(catalog,directory)
         index.flush_all()
+        assert {a for a,_,_ in index.chronological(catalog.vector(1),'',Filters())} == {1,2,3,9}
+        assert [a for a,_,_ in index.chronological(catalog.vector(1),'',Filters(folder='2004'))] == [9]
         export_snapshot(catalog,directory)
     monkeypatch.setenv('FOTOARCHIVE_SEARCH','portable')
     with closing(Library(catalog.cfg)) as app:
@@ -123,6 +128,9 @@ def test_web_portable_snapshot_search_and_saved_views(catalog,monkeypatch):
         assert app.page(dict(media_kind='video'))['files']==1
         assert app.navigation()['media']=={'video':1,'photo':9}
         assert app.page(dict(similar=1))['items'][0]['id']!=1
+        assert [a['id'] for a in app.page(dict(similar=1))['items']]==[9,3,2]
+        assert [a['id'] for a in app.page(dict(similar=1,sort='oldest'))['items']]==[2,3,9]
+        assert {a['id'] for a in app.page(dict(similar=1,sort='relevance'))['items']}=={9,3,2}
         index=app.search_index()
         vector=app.open().vector(2)
         assert index.candidates(vector,'',Filters())[0]['id']==2

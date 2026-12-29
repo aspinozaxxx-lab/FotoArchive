@@ -114,6 +114,21 @@ class PortableIndex:
             self.results.popitem(last=False)
         return ranks
 
+    def chronological(self,vector,query,filters):
+        # Stable best moment for a video, even when its frames span many pages.
+        for name,order in self._rank(vector,query,filters).items():
+            if name=='text':
+                continue  # FTS rows are a subset of photos.
+            table = self.tables[name]
+            for start in range(0,len(order),4096):
+                group = table.rows.take(order[start:start+4096])
+                ids = group['asset_id'].to_pylist()
+                versions = group['version'].to_pylist()
+                units = group['unit_id'].to_pylist() if name!='places' else [None]*len(ids)
+                yield from zip(ids,versions,units)
+        if query:
+            yield from self.catalog.named_ids(query,filters)
+
     def candidates(self,vector,query,filters,limit=200,offset=0,merge_all=False,exact=True):
         # Use the same reciprocal-rank weights and per-source deduplication
         # as the desktop. Pass IDs to SearchSession, which fetches page details.

@@ -253,6 +253,35 @@ class SearchIndex:
             where = f"(({where}) OR (present=1 AND metadata_ready=1 AND asset_id IN ({ids})))"
         return where
 
+    def chronological(self,vector,query,filters):
+        self.collect_flush(wait=True)
+        where = self._where(filters)
+        for table in ((self.table,self.contexts,self.scenes) if query else (self.table,)):
+            if not table.count_rows():
+                continue
+            # Keep all frame hits for the moment picker. The first is the best.
+            scan = table.search().where(where).select(['asset_id','version','unit_id','vector']).limit(None)
+            batches = scan.to_batches(batch_size=2048)
+            videos = {}
+            try:
+                for batch in batches:
+                    ids = batch.column('asset_id').to_pylist()
+                    versions = batch.column('version').to_pylist()
+                    units = batch.column('unit_id').to_pylist()
+                    scores = batch.column('vector').flatten().to_numpy(zero_copy_only=False).reshape(-1,768) @ vector
+                    for i,(aid,version,unit) in enumerate(zip(ids,versions,units)):
+                        if table is self.contexts or unit.endswith(':photo'):
+                            yield aid,version,None if table is self.contexts else unit
+                        else:
+                            videos.setdefault((aid,version),[]).append((float(scores[i]),unit))
+            finally:
+                batches.close()
+            for (aid,version),hits in videos.items():
+                for _,unit in sorted(hits,reverse=True):
+                    yield aid,version,unit
+        if query:
+            yield from self.catalog.named_ids(query,filters)
+
     def candidates(self, vector, query: str, filters: Filters, limit=200, offset=0, merge_all=False, exact=False):
         # Interactive reads take over after the current bounded write completes.
         self.collect_flush(wait=True)

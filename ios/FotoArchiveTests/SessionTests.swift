@@ -76,6 +76,12 @@ final class SessionTests: XCTestCase {
         defer { original.clear() }
         let material = try Material.scan(file: original.files[0], name: first.filename, role: "main")
         let spec = Manifest(files: [material.part])
+        let audit = AuditEntry(files:[Fingerprint(role:"main",sha256:material.part.sha256,size:material.part.size)])
+        let absent = AuditEntry(files:[Fingerprint(role:"main",sha256:String(repeating:"0",count:64),size:material.part.size)])
+        let before: AuditReply = try await api.post("phone/check",["items":[audit,absent]])
+        XCTAssertEqual(before.results,[.archive,.missing])
+        let dense = try await api.image(first.path("tiny"))
+        XCTAssertLessThanOrEqual(max(dense.size.width,dense.size.height),88)
         let start: Receipt = try await api.post("phone/begin", spec)
         let bytes = try Data(contentsOf: original.files[0])
         let path = "/api/phone/chunk/\(start.upload_id)/main?offset=0"
@@ -87,6 +93,8 @@ final class SessionTests: XCTestCase {
         XCTAssertTrue(added)
         let twice = try await upload.push([material], captured: nil) { _,_ in }
         XCTAssertFalse(twice)
+        let after: AuditReply = try await api.post("phone/check",["items":[audit]])
+        XCTAssertEqual(after.results,[.inbox])
         let inbox: Page = try await api.get("/api/phone")
         XCTAssertEqual(inbox.files, 1)
         let item = try XCTUnwrap(inbox.items.first)
@@ -98,6 +106,9 @@ final class SessionTests: XCTestCase {
         let paired = try Material.scan(file: motion.files[0], name: "Pair.MOV", role: "motion")
         let liveCreated = try await upload.push([material, paired], captured: nil) { _,_ in }
         XCTAssertTrue(liveCreated)
+        let pair = AuditEntry(files:audit.files+[Fingerprint(role:"motion",sha256:paired.part.sha256,size:paired.part.size)])
+        let verified: AuditReply = try await api.post("phone/check",["items":[pair]])
+        XCTAssertEqual(verified.results,[.inbox])
         let pairs: Page = try await api.get("/api/phone")
         let live = try XCTUnwrap(pairs.items.first(where: { $0.isLive }))
         let both = try await Exported.fetch(live, from: api)

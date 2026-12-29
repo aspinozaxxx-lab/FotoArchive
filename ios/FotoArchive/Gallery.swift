@@ -14,6 +14,10 @@ final class Gallery: ObservableObject {
     @Published var nav: Navigation?
     @Published var selected: Asset?
     @Published var anchor: Int?
+    @Published var points = [PlacePoint]()
+    @Published var review: FaceDraft?
+    @Published var picking: FaceDraft?
+    var returnScope: Query?
     private var running: Task<Void, Never>?
     private var generation = UUID()
     private var seen = Set<Int>()
@@ -32,7 +36,10 @@ final class Gallery: ObservableObject {
         running?.cancel()
         generation = UUID()
         let ticket = generation
-        query = value; loading = true; error = ""; needsContinuation = false
+        var normalized = value
+        normalized.normalize()
+        query = normalized; loading = true; error = ""; needsContinuation = false
+        if keep == nil { points = [] }
         let first = keep.flatMap { item in rows.firstIndex { $0.id == item.id } } ?? 0
         if keep == nil {
             rows.removeAll(keepingCapacity: true)
@@ -58,13 +65,13 @@ final class Gallery: ObservableObject {
             if ticket == generation { loading = false }
         }
     }
-    func next() {
+    func next(limit: Int = 72) {
         guard !loading, more else { return }
         let ticket = generation
         error = ""; loading = true; needsContinuation = false
         running = Task {
             do {
-                let page = try await request(offset)
+                let page = try await request(offset, limit: limit)
                 guard ticket == generation, !Task.isCancelled else { return }
                 let additional = page.items.filter { seen.insert($0.id).inserted }
                 rows.append(contentsOf: additional)
@@ -81,13 +88,15 @@ final class Gallery: ObservableObject {
         // are already materialized and use the number of cards (not files).
         offset = page.offset + page.items.count
         files = page.files
+        if let values = page.points { points = values }
         more = page.more || offset < page.total
         needsContinuation = page.items.isEmpty && more
     }
-    private func request(_ start: Int) async throws -> Page {
-        if phone { return try await api.get("/api/phone?offset=\(start)&limit=72") }
+    private func request(_ start: Int, limit: Int = 72) async throws -> Page {
+        let size = max(1,min(160,limit))
+        if phone { return try await api.get("/api/phone?offset=\(start)&limit=\(size)") }
         var body = query
-        body.offset = start
+        body.offset = start; body.limit = size
         return try await api.post("page", body)
     }
     func toggleStack(_ item: Asset) {
@@ -101,7 +110,7 @@ final class Gallery: ObservableObject {
     func similar(_ item: Asset) {
         selected = nil
         var fresh = query
-        fresh.q = ""; fresh.people = []; fresh.expanded = []
+        fresh.clearSearch()
         fresh.similar = item.id
         apply(fresh)
     }
@@ -133,75 +142,13 @@ struct RemotePhoto: View {
     }
 }
 
-struct Tile: View {
-    @ObservedObject var gallery: Gallery
-    let item: Asset
-    var body: some View {
-        Rectangle().fill(.white.opacity(0.06)).aspectRatio(1, contentMode: .fit)
-            .overlay {
-                GeometryReader { geo in
-                    RemotePhoto(api: gallery.api, path: item.path("thumb"))
-                        .frame(width: geo.size.width, height: geo.size.height)
-                }
-            }
-            .clipShape(.rect(cornerRadius: 5))
-            .contentShape(Rectangle()).onTapGesture { gallery.selected = item }
-            .accessibilityLabel("\(item.filename), \(item.date)").accessibilityAddTraits(.isButton)
-            .overlay(alignment: .bottomLeading) {
-                if item.isLive {
-                    Image(systemName: "livephoto").font(.body).shadow(radius: 3).padding(6)
-                } else if item.isVideo {
-                    let seconds = (item.duration_ms ?? 0) / 1000
-                    Label(String(format: "%d:%02d", seconds/60, seconds%60), systemImage: "play.fill")
-                        .font(.caption2.weight(.semibold)).padding(4)
-                        .background(.black.opacity(0.55), in: Capsule()).padding(4)
-                }
-            }
-            .overlay(alignment: .topTrailing) {
-                if let key = item.stack_key, let count = item.stack_count, count > 1 {
-                    Button { gallery.toggleStack(item) } label: {
-                        Label(String(count), systemImage: gallery.query.expanded.contains(key) ? "square.stack.3d.up.fill" : "square.stack")
-                            .font(.caption2.bold()).padding(.horizontal, 7).padding(.vertical, 4)
-                            .background(.ultraThinMaterial, in: Capsule()).padding(5)
-                            .contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                }
-            }
-    }
-}
-
 struct GridPage: View {
     @ObservedObject var gallery: Gallery
-    @AppStorage("columns") var columns = 3
+    let mosaic: Bool
+    let choosing: Bool
+    @Binding var marked: Set<Int>
     var body: some View {
-        ScrollViewReader { reader in
-            ScrollView {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 3), count: max(2,min(columns,6))), spacing: 3) {
-                    ForEach(gallery.rows) { item in
-                        Tile(gallery: gallery, item: item).id(item.id)
-                            .onAppear {
-                                if gallery.rows.suffix(14).contains(where: { $0.id == item.id }) { gallery.next() }
-                            }
-                    }
-                }
-                if !gallery.error.isEmpty {
-                    VStack {
-                        Text(gallery.error).font(.footnote).foregroundStyle(.secondary)
-                        Button("Повторить") {
-                            if !gallery.rows.isEmpty && gallery.more { gallery.next() }
-                            else { gallery.apply(gallery.query) }
-                        }
-                    }.padding()
-                } else if gallery.loading && !gallery.rows.isEmpty { ProgressView().padding() }
-                else if gallery.needsContinuation { Button("Продолжить поиск") { gallery.next() }.padding() }
-                else if gallery.more { Color.clear.frame(height: 1).onAppear { gallery.next() } }
-            }
-            .contentMargins(.horizontal, 5)
-            .scrollDismissesKeyboard(.immediately)
-            .refreshable { gallery.apply(gallery.query); await gallery.wait() }
-            .onChange(of: gallery.anchor) { _, value in
-                if let value { reader.scrollTo(value, anchor: .center); gallery.anchor = nil }
-            }
+        PinchGrid(gallery: gallery, mosaic: mosaic, choosing: choosing, marked: $marked)
             .overlay {
                 if gallery.rows.isEmpty && gallery.loading { ProgressView() }
                 else if gallery.rows.isEmpty && gallery.error.isEmpty && !gallery.needsContinuation {
@@ -210,8 +157,7 @@ struct GridPage: View {
                         description: Text(gallery.phone ? "Выберите оригиналы в разделе «Передача»." : "Измените запрос или фильтры."))
                 }
             }
-        }
-        .onAppear { gallery.start() }
-        .fullScreenCover(item: $gallery.selected) { item in Viewer(gallery: gallery, item: item) }
+            .onAppear { gallery.start() }
+            .fullScreenCover(item: $gallery.selected) { item in Viewer(gallery: gallery, item: item) }
     }
 }

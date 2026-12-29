@@ -24,6 +24,7 @@ from . import CONFIG, RUNTIME
 from .library import Library, Files, save_selection, string
 from . import download, people, phone
 from .maps import Maps
+from .reconcile import Reconciler
 
 PORT = 8743
 STATIC = Path(__file__).parent
@@ -123,6 +124,18 @@ class MediaResponse(web.FileResponse):
         return super()._make_response(request,'')
 
 
+def tiny_image(source, asset_id, version):
+    """Derive dense-grid tiles only from a validated, bounded thumbnail."""
+    from io import BytesIO
+    from PIL import Image
+    path = source.get('thumb',asset_id,version)
+    with Image.open(path) as image:
+        image.thumbnail((88,88))
+        target = BytesIO()
+        image.convert('RGB').save(target,'JPEG',quality=78)
+        return target.getvalue()
+
+
 def create_app(account,cfg):
     sessions = Sessions(account)
     lan = ip_network(account['network'])
@@ -146,6 +159,9 @@ def create_app(account,cfg):
     media = ThreadPoolExecutor(4,thread_name_prefix='files')
     images = ThreadPoolExecutor(2,thread_name_prefix='decode')
     inbox = phone.PhoneInbox(cfg.data_dir / 'phone-inbox')
+    reconcile = Reconciler(cfg, inbox)
+    audits = ThreadPoolExecutor(1,thread_name_prefix='reconcile')
+    checking = asyncio.Semaphore(2)
     imports = ThreadPoolExecutor(1,thread_name_prefix='phone')
     uploads = asyncio.Semaphore(3)
     waiting = asyncio.Semaphore(80)
@@ -270,6 +286,19 @@ def create_app(account,cfg):
         result = await asyncio.get_running_loop().run_in_executor(media,inbox.page,offset,limit)
         return web.json_response(result)
 
+    async def reconcile_phone(request):
+        from threading import Event
+        if checking.locked():
+            raise web.HTTPTooManyRequests(headers={'Retry-After':'2'})
+        async with checking:
+            cancelled = Event()
+            try:
+                data = await body(request)
+                result = await asyncio.get_running_loop().run_in_executor(audits,reconcile.check,data,cancelled.is_set)
+                return web.json_response(result)
+            finally:
+                cancelled.set()
+
     async def transfer(request):
         if uploads.locked():
             raise web.HTTPTooManyRequests(headers={'Retry-After':'2'})
@@ -297,6 +326,9 @@ def create_app(account,cfg):
         pool = images if kind in ('preview','live','hover') else media
         asset_id,version = int(args['id']),int(args['version'])
         source = inbox if asset_id>=phone.BASE else files
+        if kind=='tiny':
+            data = await asyncio.get_running_loop().run_in_executor(images,tiny_image,source,asset_id,version)
+            return web.Response(body=data,content_type='image/jpeg')
         result = await asyncio.get_running_loop().run_in_executor(pool,source.get,kind,asset_id,version)
         if kind=='details':
             return web.json_response(result)
@@ -324,7 +356,8 @@ def create_app(account,cfg):
         await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)
         maps.close()
-        for pool in (views,media,images,search,navigation,cartography,exports,imports):
+        await loop.run_in_executor(audits,reconcile.close)
+        for pool in (views,media,images,search,navigation,cartography,exports,imports,audits):
             pool.shutdown(cancel_futures=True)
 
     app = web.Application(client_max_size=65536,middlewares=[gate])
@@ -335,12 +368,13 @@ def create_app(account,cfg):
     app.router.add_post('/api/login',sessions.login)
     app.router.add_post('/api/logout',sessions.logout)
     app.router.add_get('/api/phone',phone_page)
+    app.router.add_post('/api/phone/check',reconcile_phone)
     app.router.add_post('/api/phone/begin',transfer)
     app.router.add_post('/api/phone/finish',transfer)
     app.router.add_put(r'/api/phone/chunk/{uid:[a-f0-9]{64}}/{role:main|motion}',transfer)
     app.router.add_get('/api/{name:me|status|navigation}',api)
     app.router.add_post('/api/{name:page|collect|counts|person|save-person|suggestions}',api)
-    app.router.add_get(r'/media/{kind:thumb|preview|details|original|video|live|hover}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
+    app.router.add_get(r'/media/{kind:tiny|thumb|preview|details|original|video|live|hover}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
     app.router.add_get(r'/portrait/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
     app.router.add_get(r'/face-frame/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
     app.router.add_get(r'/map/{name:.+}',map_resource)

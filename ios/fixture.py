@@ -58,6 +58,8 @@ def populate(cfg):
                     (n, catalog.source_id, source.name, str(n), str(source), '2003/Июль',
                      source.name, source.suffix, st.st_size, st.st_mtime_ns,
                      f'2003-07-{1+n%28:02d}T12:{n%60:02d}:00', 'Test', 'video' if movie else 'photo', str(thumb)))
+                catalog.db.execute('UPDATE assets SET content_hash=? WHERE id=?',
+                                   (hashlib.sha256(source.read_bytes()).hexdigest(), n))
     finally:
         catalog.close()
 

@@ -606,6 +606,16 @@ class Catalog:
             FROM jobs j JOIN assets a ON a.id=j.asset_id WHERE j.stage='video' AND a.present=1 AND j.file_version=a.version''').fetchone())
         return result
 
+    def named_ids(self, query, filters):
+        from .live_photos import display_sql
+        if len(query.strip()) < 3:
+            return
+        where, params = display_sql(self,filters)
+        literal = '"' + query.strip().replace('"', '""') + '"'
+        yield from self.db.execute(
+            f"SELECT a.id,a.version,NULL FROM asset_names JOIN assets a ON a.id=asset_names.rowid WHERE asset_names MATCH ? AND {where}",
+            [literal] + params)
+
     def name_matches(self, query: str, filters: Filters, limit=200, offset=0):
         if len(query.strip()) < 3:
             return []

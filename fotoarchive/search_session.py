@@ -82,11 +82,60 @@ class SearchSession:
             self.metadata_count = catalog.db.execute(
                 "SELECT count(*) FROM assets WHERE present=1 AND metadata_ready=1").fetchone()[0]
             self.exhausted = True
+        elif self.presentation_options.get('sort') in ('newest','oldest','name','added'):
+            self.freeze_order(self.presentation_options['sort'])
         else:
             self.load_more()
         if self.presentation_options.get('stacks'):
             from .presentation import Presentation
             self.presentation = Presentation(self, self.presentation_options)
+
+    def freeze_order(self, sort):
+        """Sort the complete match set once, before pagination or grouping.
+
+        For vectors each eligible indexed file eventually appears in the
+        nearest-neighbour stream. Read compact IDs directly rather than running
+        an ever larger nearest-neighbour query for every 200 rows.
+        """
+        from .presentation import SORTS
+        db = self.catalog.db
+        if self.mode == 'semantic' and self.vector is not None and hasattr(self.index,'chronological'):
+            with db:
+                db.execute('DROP TABLE IF EXISTS temp.matched_files')
+                db.execute('CREATE TEMP TABLE matched_files(id INTEGER PRIMARY KEY, version INTEGER, unit TEXT)')
+                moments = []
+                def rows():
+                    for aid,version,unit in self.index.chronological(self.vector,self.query,self.filters):
+                        if aid in self.live_matches:
+                            aid,version = self.live_matches[aid]
+                            unit = None
+                        if aid != self.exclude_id:
+                            if unit and not unit.endswith(':photo'):
+                                moments.append((unit,aid))
+                                if len(moments)>=1024:
+                                    db.executemany('INSERT OR IGNORE INTO search_moments VALUES(?,?)',moments)
+                                    moments.clear()
+                            yield aid,version,unit
+                db.executemany('''INSERT INTO matched_files VALUES(?,?,?)
+                    ON CONFLICT(id) DO UPDATE SET unit=excluded.unit WHERE unit IS NULL''', rows())
+                db.executemany('INSERT OR IGNORE INTO search_moments VALUES(?,?)',moments)
+                db.execute('''INSERT INTO active_search(asset_id,file_version,unit_id,ordinal)
+                    SELECT a.id,a.version,m.unit,row_number() OVER (ORDER BY '''+SORTS[sort]+''')-1
+                    FROM (SELECT id AS aid,version AS ver,unit FROM matched_files) m
+                    CROSS JOIN assets a ON a.id=m.aid AND a.version=m.ver WHERE a.present=1 AND a.metadata_ready=1''')
+                db.execute('DROP TABLE matched_files')
+            self.exhausted = True
+        else:
+            while not self.exhausted:
+                self.load_more()
+            with db:
+                db.execute('DROP TABLE IF EXISTS temp.ordered_matches')
+                db.execute('''CREATE TEMP TABLE ordered_matches AS
+                    SELECT s.asset_id, row_number() OVER (ORDER BY '''+SORTS[sort]+''')-1 AS position
+                    FROM active_search s CROSS JOIN assets a ON a.id=s.asset_id''')
+                db.execute('UPDATE active_search SET ordinal=position FROM ordered_matches m WHERE active_search.asset_id=m.asset_id')
+                db.execute('DROP TABLE ordered_matches')
+        self.ordinal = db.execute('SELECT count(*) FROM active_search').fetchone()[0]
 
     def configure_presentation(self, options):
         self.presentation_options = options
@@ -268,7 +317,11 @@ class SearchSession:
             where += " AND s.verdict=?"
             params.append(self.view_verdict)
         sql = " FROM active_search s JOIN assets a ON a.id=s.asset_id WHERE " + where
-        total = self.catalog.db.execute("SELECT count(*)" + sql, params).fetchone()[0]
+        if self.exhausted and not self.view_verdict and self.presentation_options.get('sort') in ('newest','oldest','name','added'):
+            total = self.ordinal
+            sql = " FROM active_search s INDEXED BY active_search_order CROSS JOIN assets a ON a.id=s.asset_id WHERE "+where
+        else:
+            total = self.catalog.db.execute("SELECT count(*)" + sql, params).fetchone()[0]
         if expand and self.view_verdict in ("", "pending"):
             # Sparse face/AND matches must not monopolize the model coordinator.
             # A page can be short; has_more lets scrolling continue the stream.

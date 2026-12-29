@@ -130,6 +130,8 @@ class PhoneInbox:
                                 spec TEXT NOT NULL, updated INTEGER NOT NULL, item TEXT);
                             CREATE INDEX IF NOT EXISTS available ON imports(id) WHERE item IS NOT NULL;
                             CREATE INDEX IF NOT EXISTS pending ON imports(updated) WHERE item IS NULL;
+                            CREATE INDEX IF NOT EXISTS phone_main ON imports(json_extract(spec,'$.parts.main.sha256')) WHERE item IS NOT NULL;
+                            CREATE INDEX IF NOT EXISTS phone_motion ON imports(json_extract(spec,'$.parts.motion.sha256')) WHERE item IS NOT NULL;
                         ''')
                     self.initialized = True
         db = sqlite3.connect(self.database, isolation_level=None)
@@ -205,6 +207,10 @@ class PhoneInbox:
                 size = path.stat().st_size if path.is_file() else 0
                 if size > part['size'] or (done and size != part['size']):
                     raise TransferError(409, 'inconsistent_storage')
+                if done:
+                    with safe_file(path, folder, PHOTOS | MOVIES).open('rb') as original:
+                        if hashlib.file_digest(original, 'sha256').hexdigest() != part['sha256']:
+                            raise TransferError(409, 'inconsistent_storage')
                 offsets[role] = size
             return dict(upload_id=uid, complete=bool(done), offsets=offsets, chunk_size=CHUNK)
 

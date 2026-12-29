@@ -8,6 +8,7 @@ enum ArchiveError: LocalizedError {
     case status(Int)
     var errorDescription: String? {
         switch self {
+        case .status(400): return "Проверьте фильтры, примеры лиц и готовность данных поиска."
         case .message(let text): return text
         case .status(401): return "Проверьте имя и пароль или войдите заново."
         case .status(403): return "Проверьте адрес и подключение к домашней сети."
@@ -108,7 +109,7 @@ final class ArchiveAPI: @unchecked Sendable {
         if let protocolClasses { config.protocolClasses = protocolClasses }
         session = URLSession(configuration: config, delegate: Trust(endpoint), delegateQueue: nil)
         images.totalCostLimit = 72 * 1024 * 1024
-        images.countLimit = 220
+        images.countLimit = 1200
     }
     deinit { close() }
     func close() { session.invalidateAndCancel(); images.removeAllObjects() }
@@ -144,6 +145,9 @@ final class ArchiveAPI: @unchecked Sendable {
     }
     func post<T: Decodable, Body: Encodable>(_ name: String, _ body: Body, cellular: Bool = true) async throws -> T {
         var r = try request("/api/" + name, method: "POST", cellular: cellular)
+        if name == "phone/check" || name == "phone/begin" || name == "phone/finish" {
+            r.timeoutInterval = 1800
+        }
         r.httpBody = try JSONEncoder().encode(body)
         let (bytes, _) = try await data(r)
         return try JSONDecoder().decode(T.self, from: bytes)

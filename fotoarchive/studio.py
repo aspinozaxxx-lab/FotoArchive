@@ -145,6 +145,7 @@ class Studio:
         def sync():
             for i,action in enumerate(popup.actions()):
                 action.setChecked(i==self.sort_combo.currentIndex())
+                action.setEnabled(self.sort_combo.itemData(i)!='relevance' or bool(self.reference or self.search_box.text().strip()))
         popup.aboutToShow.connect(sync)
         self.sort_button.setMenu(popup)
         return self.sort_button

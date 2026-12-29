@@ -267,11 +267,12 @@ class Library:
         from .people import suggestions
         return suggestions(self.search_index(),filters(data),data)
 
-    def ranked(self,flt,query,similar,people,mode,offset,examples=(),rejected=()):
+    def ranked(self,flt,query,similar,people,mode,offset,examples=(),rejected=(),sort='newest'):
         cat = self.open()
+        collection = cat.db.execute('SELECT revision FROM collections WHERE id=?',(flt.collection_id,)).fetchone() if flt.collection_id else None
         key = (cat.state('browse_revision'),cat.state('video_people_revision'),repr(flt),query,similar,
-               tuple(people),mode,tuple(examples),tuple(rejected))
-        if offset and key in self.searches:
+               tuple(people),mode,tuple(examples),tuple(rejected),sort,collection[0] if collection else None)
+        if key in self.searches and (offset or os.environ.get('FOTOARCHIVE_SEARCH')=='portable'):
             self.searches.move_to_end(key)
             return self.searches[key]
         self.search_index()
@@ -300,7 +301,8 @@ class Library:
         reader = Catalog.open_reader(self.cfg)
         try:
             session = SearchSession(reader,self.index,1,flt,query,vector,[],mode='face' if people or examples else 'semantic',
-                exclude_id=similar or None,face_groups=groups,people_mode=mode,excluded_faces=rejected)
+                exclude_id=similar or None,face_groups=groups,people_mode=mode,excluded_faces=rejected,
+                presentation={'sort':sort})
         except Exception:
             reader.close()
             raise
@@ -323,12 +325,14 @@ class Library:
         similar = number(data.get('similar',0),0)
         if sum(map(bool,[q,similar,people,examples]))>1 or (rejected and not examples):
             raise ValueError('search mode')
+        sort = string(data,'sort',16) or 'newest'
+        if sort not in (*SORTS, 'relevance'):
+            raise ValueError('sort')
         if q or similar or people or examples:
-            sess = self.ranked(flt,q,similar,people,'any' if data.get('any') else 'all',offset,examples,rejected)
+            sess = self.ranked(flt,q,similar,people,'any' if data.get('any') else 'all',offset,examples,rejected,sort)
         else:
-            sort = string(data,'sort',16) or 'newest'
-            if sort not in SORTS:
-                raise ValueError('sort')
+            if sort=='relevance':
+                sort = 'newest'
             opts = dict(stacks=data.get('stacks',True) is True,visual=True,seconds=5,versions=True,
                         sort=sort,expanded=strings(data,'expanded',512))
             cmd = dict(id=1,filters=vars(flt),presentation=opts)

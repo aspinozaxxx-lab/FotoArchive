@@ -2,6 +2,29 @@ import XCTest
 @testable import FotoArchive
 
 final class ContractTests: XCTestCase {
+    @MainActor
+    func testFaceScopeAndOrder() throws {
+        var q = Query()
+        XCTAssertEqual(q.sort,"newest")
+        q.folder = "2007"; q.has_gps = true
+        q.search("лето"); q.sort = "relevance"
+        var draft = FaceDraft(yes:["a"],no:["b"])
+        draft.decide("b",1); draft.decide("a",-1)
+        q.faces(draft.yes,excluding:draft.no)
+        XCTAssertEqual(q.examples,["b"]); XCTAssertEqual(q.rejected,["a"])
+        XCTAssertTrue(q.q.isEmpty && q.ranked && q.has_gps)
+        let suggestion = FaceReview.Suggest(excluded:["a"],person:"key",scope:q)
+        let data = try JSONSerialization.jsonObject(with:JSONEncoder().encode(suggestion)) as? [String:Any]
+        XCTAssertEqual(data?["examples"] as? [String],["b"])
+        XCTAssertEqual(data?["person"] as? String,"key")
+        q.toggle("c")
+        XCTAssertTrue(q.examples.isEmpty && q.rejected.isEmpty)
+        q.clearSearch(); q.normalize()
+        XCTAssertEqual(q.folder,"2007"); XCTAssertEqual(q.sort,"newest")
+        let person = PersonRecord(id:"i",name:"N",examples:["a"],rejected:[],cover:nil)
+        let stored = try JSONSerialization.jsonObject(with:JSONEncoder().encode(person)) as? [String:Any]
+        XCTAssertTrue(stored?["cover"] is NSNull)
+    }
     func testAddressAndOrigin() throws {
         let service = try Endpoint("EXAMPLE.test:8743/", pin: "")
         let api = ArchiveAPI(service)

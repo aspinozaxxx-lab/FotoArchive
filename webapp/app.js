@@ -396,7 +396,11 @@ function tags(){
   const ranked=!!(state.q||state.similar||state.people||state.examples);
   $('title').textContent=state.q?'Результаты поиска':state.similar?'Похожие кадры':state.people||state.examples?'Люди':
     (nav.collections||[]).find(x=>x.id===state.collection_id)?.name||state.folder?.split('/').pop()||'Весь архив';
-  $('sort').disabled=ranked;$('order').hidden=ranked;
+  if(!ranked && state.sort==='relevance')state.sort='newest';
+  $('sort').querySelector('[value=relevance]').disabled=!ranked;
+  $('sort').value=state.sort;
+  $('order').title='Сортировка · '+$('sort').selectedOptions[0].textContent;
+  $('order').classList.toggle('on',state.sort==='relevance');
   $('stacks').disabled=ranked;$('stacks').classList.toggle('on',state.stacks&&!ranked);
   $('archive').classList.toggle('on',!ranked&&!state.folder&&!state.collection_id&&!state.geo_bounds);
   $('persons').classList.toggle('on',!!(state.people||state.examples));

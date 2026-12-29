@@ -2,7 +2,7 @@ import Foundation
 import Photos
 import CryptoKit
 
-struct Part: Encodable {
+struct Part: Codable {
     let filename, role, sha256: String
     let size: Int
 }
@@ -42,22 +42,30 @@ struct Upload {
     let cellular: Bool
     typealias Progress = @Sendable (String, Double) -> Void
 
-    func transfer(_ localID: String, progress: @escaping Progress) async throws -> Bool {
-        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: nil).firstObject else {
-            throw ArchiveError.message("Нет доступа к оригиналу. Проверьте выбор снимков в настройках «Фото».")
-        }
+    static func originals(_ asset: PHAsset) throws -> [(String,PHAssetResource)] {
         let resources = PHAssetResource.assetResources(for: asset)
         let mainType: PHAssetResourceType = asset.mediaType == .video ? .video : .photo
         guard let main = resources.first(where: { $0.type == mainType }) else {
             throw ArchiveError.message("Не удалось получить оригинал.")
         }
         var resourcesToCopy: [(String, PHAssetResource)] = [("main", main)]
-        if asset.mediaSubtypes.contains(.photoLive) {
+        if asset.mediaSubtypes.contains(.photoLive) || resources.contains(where: { $0.type == .pairedVideo }) {
             guard let motion = resources.first(where: { $0.type == .pairedVideo }) else {
                 throw ArchiveError.message("Не удалось получить видео для Live Photo.")
             }
             resourcesToCopy.append(("motion", motion))
         }
+        return resourcesToCopy
+    }
+
+    func transfer(_ localID: String, progress: @escaping Progress) async throws -> Bool {
+        let options = PHFetchOptions()
+        options.includeHiddenAssets = true
+        options.includeAllBurstAssets = true
+        guard let asset = PHAsset.fetchAssets(withLocalIdentifiers: [localID], options: options).firstObject else {
+            throw ArchiveError.message("Нет доступа к оригиналу. Проверьте выбор снимков в настройках «Фото».")
+        }
+        let resourcesToCopy = try Self.originals(asset)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("FA-upload-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
         defer { try? FileManager.default.removeItem(at: folder) }

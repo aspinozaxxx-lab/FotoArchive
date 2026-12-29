@@ -16,6 +16,7 @@ final class TransferQueue: ObservableObject {
     @Published private(set) var skipped = 0
     @Published private(set) var revision = 0
     @Published var warning = ""
+    let audit: LibraryAudit
     private let api: ArchiveAPI
     private let key: String
     private var worker: Task<Void, Never>?
@@ -28,6 +29,7 @@ final class TransferQueue: ObservableObject {
 
     init(api: ArchiveAPI) {
         self.api = api
+        self.audit = LibraryAudit(api:api)
         let config = api.endpoint
         let account = UserDefaults.standard.string(forKey: "FAAccount") ?? ""
         key = SHA256.hash(data: Data((config.origin.absoluteString + "|" + config.pin + "|" + account).utf8)).hex
@@ -43,6 +45,7 @@ final class TransferQueue: ObservableObject {
                     self.pause()
                     self.phase = "Ожидание Wi-Fi"
                 } else if wifi && self.phase == "Ожидание Wi-Fi" { self.resume() }
+                if !wifi && self.wifiOnly && self.audit.running { self.audit.pause() }
             }
         }
         monitor.start(queue: DispatchQueue(label: "archive.wifi"))
@@ -61,6 +64,13 @@ final class TransferQueue: ObservableObject {
         wifiOnly = value
         defaults.set(!value, forKey: key + ".cellular")
         if running || phase == "Ожидание Wi-Fi" { pause(); resume() }
+        audit.pause()
+    }
+    func startAudit(resume: Bool, cloud: Bool) async {
+        guard await access() else { return }
+        guard !wifiOnly || hasWifi else { warning = "Подключите iPhone к Wi-Fi для сверки."; return }
+        warning = ""
+        audit.begin(resume:resume,cloud:cloud,cellular:!wifiOnly)
     }
     func setAuto(_ value: Bool) async {
         if value {
@@ -103,6 +113,7 @@ final class TransferQueue: ObservableObject {
         if start { resume() }
     }
     func pause() {
+        audit.pause()
         generation = UUID()
         worker?.cancel(); worker = nil
         scan?.cancel()
@@ -141,6 +152,7 @@ final class TransferQueue: ObservableObject {
                     guard !Task.isCancelled && generation == token else { return }
                     if created { completed += 1 } else { skipped += 1 }
                     pending.removeFirst(); persist(); revision += 1
+                    audit.uploaded(id)
                 } catch {
                     guard !Task.isCancelled && generation == token else { return }
                     phase = "Приостановлено"; warning = error.localizedDescription
@@ -177,6 +189,7 @@ struct TransferView: View {
                 } footer: {
                     Text("В архив передаются оригиналы. Снимки остаются на iPhone.")
                 }
+                AuditSection(audit:queue.audit,queue:queue)
                 if !queue.phase.isEmpty || queue.pendingCount > 0 || !queue.warning.isEmpty {
                     Section {
                         if !queue.phase.isEmpty { Text(queue.phase).font(.subheadline) }
