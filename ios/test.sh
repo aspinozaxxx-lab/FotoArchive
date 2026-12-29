@@ -32,7 +32,7 @@ xcrun simctl boot "$sim" 2>/dev/null || xcrun simctl bootstatus "$sim" -b
 set +e
 xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -destination "id=$sim" \
     -parallel-testing-enabled NO -configuration Debug -resultBundlePath "$dd/Tests.xcresult" test 2>&1 \
-    | grep -E 'Testing|Test Suite|Test Case|[Ee]rror:|FAILED|failed|succeeded|Fatal error|unexpected|signal|Executed|timed out|XCTAssert|TEST |test server|Test session'
+    | grep -E '^Test Suite|^Test Case|[Ee]rror:|FAILED|failed|Fatal error|unexpected|signal|Executed|timed out|XCTAssert|TEST |test server|Test session'
 status=${PIPESTATUS[0]}
 set -e
 if [[ "$status" != 0 ]]; then

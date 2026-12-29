@@ -9,6 +9,7 @@ final class Gallery: ObservableObject {
     @Published private(set) var files: Int?
     @Published private(set) var loading = false
     @Published private(set) var more = false
+    @Published private(set) var needsContinuation = false
     @Published var error = ""
     @Published var nav: Navigation?
     @Published var selected: Asset?
@@ -31,7 +32,7 @@ final class Gallery: ObservableObject {
         running?.cancel()
         generation = UUID()
         let ticket = generation
-        query = value; loading = true; error = ""
+        query = value; loading = true; error = ""; needsContinuation = false
         let first = keep.flatMap { item in rows.firstIndex { $0.id == item.id } } ?? 0
         if keep == nil {
             rows.removeAll(keepingCapacity: true)
@@ -47,9 +48,7 @@ final class Gallery: ObservableObject {
                 guard ticket == generation, !Task.isCancelled else { return }
                 seen = Set(prefix.map(\.id))
                 rows = prefix + page.items.filter { seen.insert($0.id).inserted }
-                offset = page.offset + page.items.count
-                files = page.files
-                more = page.more && !page.items.isEmpty
+                updatePage(page)
                 if let keep {
                     anchor = rows.first(where: { $0.stack_key == keep.stack_key })?.id ?? keep.id
                 }
@@ -62,16 +61,14 @@ final class Gallery: ObservableObject {
     func next() {
         guard !loading, more else { return }
         let ticket = generation
-        error = ""; loading = true
+        error = ""; loading = true; needsContinuation = false
         running = Task {
             do {
                 let page = try await request(offset)
                 guard ticket == generation, !Task.isCancelled else { return }
                 let additional = page.items.filter { seen.insert($0.id).inserted }
                 rows.append(contentsOf: additional)
-                offset += page.items.count
-                files = page.files
-                more = page.more && !page.items.isEmpty
+                updatePage(page)
             } catch {
                 if ticket == generation && !Task.isCancelled { self.error = error.localizedDescription }
             }
@@ -79,6 +76,14 @@ final class Gallery: ObservableObject {
         }
     }
     func wait() async { await running?.value }
+    private func updatePage(_ page: Page) {
+        // "more" is for unfinished ranked searches. Ordinary archive results
+        // are already materialized and use the number of cards (not files).
+        offset = page.offset + page.items.count
+        files = page.files
+        more = page.more || offset < page.total
+        needsContinuation = page.items.isEmpty && more
+    }
     private func request(_ start: Int) async throws -> Page {
         if phone { return try await api.get("/api/phone?offset=\(start)&limit=72") }
         var body = query
@@ -188,6 +193,7 @@ struct GridPage: View {
                         }
                     }.padding()
                 } else if gallery.loading && !gallery.rows.isEmpty { ProgressView().padding() }
+                else if gallery.needsContinuation { Button("Продолжить поиск") { gallery.next() }.padding() }
                 else if gallery.more { Color.clear.frame(height: 1).onAppear { gallery.next() } }
             }
             .contentMargins(.horizontal, 5)
@@ -198,7 +204,7 @@ struct GridPage: View {
             }
             .overlay {
                 if gallery.rows.isEmpty && gallery.loading { ProgressView() }
-                else if gallery.rows.isEmpty && gallery.error.isEmpty {
+                else if gallery.rows.isEmpty && gallery.error.isEmpty && !gallery.needsContinuation {
                     ContentUnavailableView(gallery.phone ? "Пока нет снимков" : "Ничего не найдено",
                         systemImage: gallery.phone ? "iphone.and.arrow.forward" : "photo.on.rectangle",
                         description: Text(gallery.phone ? "Выберите оригиналы в разделе «Передача»." : "Измените запрос или фильтры."))
