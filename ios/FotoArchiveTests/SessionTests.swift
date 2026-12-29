@@ -20,11 +20,12 @@ final class SessionTests: XCTestCase {
         do {
             _ = try await wrong.data(wrong.request("/"))
             XCTFail("Accepted the wrong certificate")
-        } catch { XCTAssertTrue(error is URLError) }
+        } catch { XCTAssertTrue(error is URLError, error.localizedDescription) }
         do {
             let _: Page = try await api.get("/api/phone")
             XCTFail("Accepted an anonymous reader")
         } catch ArchiveError.status(401) {}
+        print("test server accepted the TLS connection")
         let _: ArchiveAccount = try await api.post("login", Login(user: "test", password: fixture.password))
         let me: ArchiveAccount = try await api.get("/api/me")
         XCTAssertEqual(me.user, "test")
@@ -52,9 +53,11 @@ final class SessionTests: XCTestCase {
         gallery.apply(query)
         await gallery.wait()
         let first = try XCTUnwrap(gallery.rows.first)
+        print("test server read gallery")
         let thumb = try await api.image(first.path("thumb"))
         XCTAssertGreaterThan(thumb.size.width, 100)
         try await renderScreens(api: api, gallery: gallery, item: first)
+        print("test server rendered screens")
         let original = try await Exported.fetch(first, from: api)
         defer { original.clear() }
         let material = try Material.scan(file: original.files[0], name: first.filename, role: "main")
@@ -76,6 +79,7 @@ final class SessionTests: XCTestCase {
         let fileOnServer = try await Exported.fetch(item, from: api)
         defer { fileOnServer.clear() }
         XCTAssertEqual(try Data(contentsOf: fileOnServer.files[0]), bytes)
+        print("test server upload complete")
         let _: NoBody = try await api.post("logout", NoBody())
         do {
             _ = try await api.data(api.request(item.path("original")))

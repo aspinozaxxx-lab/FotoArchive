@@ -101,6 +101,7 @@ final class ArchiveAPI: @unchecked Sendable {
         config.urlCache = nil
         config.urlCredentialStorage = nil
         config.httpCookieAcceptPolicy = .always
+        config.httpShouldSetCookies = true
         config.httpMaximumConnectionsPerHost = 6
         config.timeoutIntervalForRequest = 90
         config.timeoutIntervalForResource = 3600
@@ -113,6 +114,7 @@ final class ArchiveAPI: @unchecked Sendable {
     func close() { session.invalidateAndCancel(); images.removeAllObjects() }
     func request(_ path: String, method: String = "GET", cellular: Bool = true) throws -> URLRequest {
         var r = URLRequest(url: try endpoint.url(path))
+        r.mainDocumentURL = endpoint.origin
         r.httpMethod = method
         r.allowsCellularAccess = cellular
         if method != "GET" {

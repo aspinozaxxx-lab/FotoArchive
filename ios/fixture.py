@@ -56,6 +56,10 @@ async def run(root, ready):
     account = json.loads((keys / 'account.json').read_text())
     server.Library.warm_search = lambda self: None  # no models or photo data on the runner
     app = server.create_app(account, cfg)
+    async def status(request, response):
+        if not request.path.startswith('/media/thumb'):
+            print(request.method, request.path.split('/')[1:3], response.status, flush=True)
+    app.on_response_prepare.append(status)
     runner = web.AppRunner(app, access_log=None)
     await runner.setup()
     try:

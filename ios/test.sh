@@ -30,7 +30,16 @@ dd=$(mktemp -d)
 build=(xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -quiet)
 "${build[@]}" -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build
 xcrun simctl boot "$sim" 2>/dev/null || xcrun simctl bootstatus "$sim" -b
-"${build[@]}" -destination "id=$sim" -parallel-testing-enabled NO -configuration Debug -resultBundlePath "$dd/Tests.xcresult" test
+set +e
+xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -destination "id=$sim" \
+    -parallel-testing-enabled NO -configuration Debug -resultBundlePath "$dd/Tests.xcresult" test 2>&1 \
+    | grep -E 'Testing|Test Suite|Test Case|[Ee]rror:|FAILED|failed|succeeded|Fatal error|unexpected|signal|Executed|timed out|XCTAssert|TEST |test server|Test session'
+status=${PIPESTATUS[0]}
+set -e
+if [[ "$status" != 0 ]]; then
+    xcrun xcresulttool get test-results summary --path "$dd/Tests.xcresult" || true
+    exit "$status"
+fi
 xcrun xcresulttool get test-results summary --path "$dd/Tests.xcresult" | python3 -c '
 import json, sys
 data=json.load(sys.stdin)
