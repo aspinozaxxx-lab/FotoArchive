@@ -144,6 +144,35 @@ final class SessionTests: XCTestCase {
             overlay.rootViewController = host
             overlay.makeKeyAndVisible()
             try await Task.sleep(for: .seconds(2))
+            if file == "Gallery.png" {
+                // The first cell was primed by the contract test. Verify every
+                // visible tile, including the ones that must come over HTTPS.
+                @MainActor func tiles(_ view: UIView) -> [UICollectionViewCell] {
+                    if let list = view as? UICollectionView {
+                        let cells = list.visibleCells.filter {
+                            $0.accessibilityIdentifier?.hasPrefix("grid.asset.") == true
+                        }
+                        if !cells.isEmpty { return cells }
+                    }
+                    return view.subviews.flatMap { tiles($0) }
+                }
+                var counts = (loaded:0, visible:0)
+                for _ in 0..<120 {
+                    let visible = tiles(host.view).filter { view in
+                        let rect = view.convert(view.bounds, to:host.view)
+                        return view.window != nil && rect.intersects(host.view.bounds) && !view.isHidden
+                    }
+                    let loaded = visible.filter { cell in
+                        cell.contentView.subviews.compactMap { $0 as? UIImageView }.first?.image != nil
+                    }.count
+                    counts = (loaded,visible.count)
+                    if counts.visible >= 3 && counts.loaded == counts.visible { break }
+                    try await Task.sleep(for:.milliseconds(100))
+                }
+                print("test server visible thumbnails",counts.loaded,counts.visible)
+                XCTAssertGreaterThanOrEqual(counts.visible,3)
+                XCTAssertEqual(counts.loaded,counts.visible)
+            }
             let image = UIGraphicsImageRenderer(bounds: overlay.bounds).image { _ in
                 overlay.drawHierarchy(in: overlay.bounds, afterScreenUpdates: true)
             }
