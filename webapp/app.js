@@ -103,7 +103,7 @@ $('archive').onclick=()=>{
   state.media_kind='';form.elements.date_to.setCustomValidity('');form.reset();$('findFolder').value='';
   setScope();
 };
-$('search').onsubmit=e=>{e.preventDefault();const query=$('query').value.trim();resetSearch();state.q=query;$('query').value=query;reload()};
+$('search').onsubmit=e=>{e.preventDefault();const query=$('query').value.trim();resetSearch();state.q=query;if(query)state.sort='relevance';$('query').value=query;reload()};
 $('query').onsearch=()=>{if(!$('query').value&&state.q){resetSearch();reload()}};
 $('filter').onclick=()=>{
   form.elements.date_to.setCustomValidity('');
@@ -659,7 +659,7 @@ function toggleDetails(show){
 $('info').onclick=()=>toggleDetails($('details').hidden);
 $('closeInfo').onclick=()=>toggleDetails(false);
 function similar(a){
-  $('viewer').close();resetSearch();state.similar=a.id;
+  $('viewer').close();resetSearch();state.similar=a.id;state.sort='relevance';
   if(narrow())toggleDetails(false);
   reload();
 }

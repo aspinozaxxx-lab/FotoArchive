@@ -1101,6 +1101,13 @@ class MainWindow(Workspace, QMainWindow):
             place=self.place_query.text().strip() if hasattr(self,'place_query') else '',geo_bounds=self.geo_bounds,
             has_gps=self.gps_check.isChecked() if hasattr(self,'gps_check') else False))
 
+    def start_ranked_search(self):
+        if self.search_box.text().strip() or (self.reference and self.reference[0]=='similar'):
+            old = self.sort_combo.blockSignals(True)
+            self.sort_combo.setCurrentIndex(self.sort_combo.findData('relevance'))
+            self.sort_combo.blockSignals(old)
+        self.search()
+
     def search(self, preserve_position=False):
         if self._restoring_controls:
             return
@@ -1253,7 +1260,7 @@ class MainWindow(Workspace, QMainWindow):
             self.reference = ("similar", "asset_id", self.selected_asset["id"])
             self.reference_unit = self.selected_asset.get('unit_id')
             self.search_box.clear()
-            self.search()
+            self.start_ranked_search()
 
     def find_person(self, face_id):
         if len(self.selected_people)>1:

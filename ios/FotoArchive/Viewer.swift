@@ -219,13 +219,18 @@ struct Viewer: View {
         }.padding(.horizontal, 4)
     }
     private func controls(_ item: Asset, _ index: Int) -> some View {
-        HStack {
+        HStack(spacing:4) {
             Button { step(-1) } label: { Image(systemName: "chevron.left").frame(width: 44, height: 44) }
                 .disabled(index == 0).accessibilityLabel("Назад")
             Spacer()
             if action != nil {
                 Button { action?.cancel() } label: { HStack { ProgressView(); Text("Отмена").font(.footnote) } }
             } else {
+                if !item.isPhone {
+                    Button { afterViewer { gallery.similar(item) } } label: {
+                        Image(systemName:"sparkle.magnifyingglass").frame(width:44,height:44)
+                    }.accessibilityLabel("Найти похожие фото")
+                }
                 Button { export(item, mode: .share) } label: { Image(systemName: "square.and.arrow.up").frame(width: 44, height: 44) }
                     .accessibilityLabel("Поделиться оригиналом")
                 Menu {
@@ -234,7 +239,6 @@ struct Viewer: View {
                         Button("Скопировать снимок", systemImage: "doc.on.doc") { export(item, mode: .copy) }
                     }
                     if !item.isPhone {
-                        Button("Найти похожие фото", systemImage: "sparkle.magnifyingglass") { afterViewer { gallery.similar(item) } }
                         Button("В подборку", systemImage: "rectangle.stack.badge.plus") { saveCollection = true }
                     }
                 } label: { Image(systemName: "ellipsis.circle").frame(width: 44, height: 44) }

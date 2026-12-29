@@ -112,6 +112,7 @@ final class Gallery: ObservableObject {
         var fresh = query
         fresh.clearSearch()
         fresh.similar = item.id
+        fresh.sort = "relevance"
         apply(fresh)
     }
 }

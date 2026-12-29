@@ -56,6 +56,15 @@ def test_multi_example_union_best_score_pagination_and_prefilters(tmp_path):
     assert found == {a["id"] for a in first} | {a["id"] for a in second}
     assert len(both) == len(found) == 321
     assert len(both) > len(first) and len(both) > len(second)
+    for sort,reverse in (('newest',True), ('oldest',False)):
+        frozen = SearchSession(catalog,index,1,Filters(),"",vectors,[],mode="face",presentation=dict(sort=sort))
+        ordered = [a['id'] for offset in range(0,len(both),73)
+                   for a in frozen.page(offset=offset,limit=73)['items']]
+        assert ordered == sorted(found,key=lambda i: ((i-1)%2==0,i),reverse=reverse)
+    groups=[dict(vectors=[v],rejected=[]) for v in vectors]
+    paired=SearchSession(catalog,index,1,Filters(),"",vectors,[],mode="face",face_groups=groups)
+    common={a["id"] for a in first} & {a["id"] for a in second}
+    assert {a['id'] for a in paired.page()['items']} == {i for i in common if (i-1)%10==0}
     assert all(both[i]["face_score"] >= both[i+1]["face_score"] for i in range(len(both)-1))
     for row in both:
         assert row["face_score"] == pytest.approx(max(values[row["id"]] @ v for v in vectors), abs=1e-5)

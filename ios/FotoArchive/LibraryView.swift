@@ -63,6 +63,7 @@ struct CatalogPane: View {
     private func submit() {
         var next = gallery.query
         next.search(search)
+        if !next.q.isEmpty { next.sort = "relevance" }
         gallery.apply(next)
         editing = false
     }

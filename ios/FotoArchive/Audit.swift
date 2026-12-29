@@ -119,7 +119,7 @@ final class LibraryAudit: ObservableObject {
     @Published private(set) var inInbox = 0
     @Published private(set) var missing: [AuditItem] = []
     @Published private(set) var issues: [AuditItem] = []
-    @Published private(set) var extras = 0
+    @Published private(set) var extras: [AuditItem] = []
     @Published private(set) var sent = 0
     @Published private(set) var message = ""
     @Published private(set) var date: Date?
@@ -133,7 +133,7 @@ final class LibraryAudit: ObservableObject {
     var canResume: Bool { snapshot != nil && !finished && !running }
     var pending: [AuditItem] { missing.filter { !uploadedIDs.contains($0.id) } }
     var confirmed: Bool {
-        finished && !limited && total > 0 && done == total && inInbox + inArchive == total && extras == 0
+        finished && !limited && total > 0 && done == total && inInbox + inArchive == total && extras.isEmpty
     }
     init(api: ArchiveAPI) { self.api = api }
     func uploaded(_ id: String) {
@@ -149,7 +149,7 @@ final class LibraryAudit: ObservableObject {
         guard !running else { return }
         if !resume || !canResume {
             total = 0; done = 0; inArchive = 0; inInbox = 0
-            extras = 0; sent = 0; missing = []; issues = []; snapshot = nil
+            extras = []; sent = 0; missing = []; issues = []; snapshot = nil
             uploadedIDs = []; remaining = []; date = nil
             limited = PHPhotoLibrary.authorizationStatus(for:.readWrite) != .authorized
         }
@@ -204,7 +204,7 @@ final class LibraryAudit: ObservableObject {
     private func record(_ item: AuditItem, _ status: Presence) {
         var row = item
         row.entry = nil
-        if row.extra { extras += 1 }
+        if row.extra { extras.append(row) }
         switch status {
         case .archive: inArchive += 1
         case .inbox: inInbox += 1
@@ -260,8 +260,11 @@ struct AuditSection: View {
                         List(audit.issues) { item in AuditRow(item:item) }.navigationTitle("Не проверено")
                     }.foregroundStyle(.orange)
                 }
-                if audit.extras > 0 {
-                    Text("Дополнительные ресурсы у \(audit.extras) объектов. Правки, альтернативные файлы и служебные данные не проверялись.").font(.footnote).foregroundStyle(.orange)
+                if !audit.extras.isEmpty {
+                    NavigationLink("Есть дополнительные версии · \(audit.extras.count)") {
+                        List(audit.extras) { item in AuditRow(item:item) }.navigationTitle("Дополнительные версии")
+                    }.foregroundStyle(.orange)
+                    Text("Правки, альтернативные файлы и служебные данные не проверялись.").font(.footnote).foregroundStyle(.orange)
                 }
                 if audit.confirmed { Label("Все доступные оригиналы совпали",systemImage:"checkmark.circle.fill").foregroundStyle(Color.glacier) }
                 if !audit.missing.isEmpty && !audit.running {

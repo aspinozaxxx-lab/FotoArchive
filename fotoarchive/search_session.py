@@ -18,6 +18,7 @@ class SearchSession:
         self.presentation = None
         self.presentation_options = presentation or {}
         self.face_stream = None
+        self.frozen = False
         from .live_photos import searchable_pairs
         self.live_matches = searchable_pairs(catalog,filters) if mode!='browse' and vector is not None else {}
         self.ann = mode == "semantic" and vector is not None and bool(catalog.state("ann_rows", 0)) and not getattr(index,'exact_only',False)
@@ -61,9 +62,12 @@ class SearchSession:
             import numpy as np
             from .face_search import CombinedFaceStream, FaceSearchStream
             refs = list(np.atleast_2d(vector))
-            self.face_stream = (CombinedFaceStream(catalog,index,refs,filters,excluded_faces)
+            self.face_stream = (CombinedFaceStream(catalog,index,refs,filters,excluded_faces,
+                                                    self.face_groups,self.people_mode=='all')
                                 if hasattr(index,'face_batches') or (len(refs)>1 and hasattr(index,'faces'))
                                 else FaceSearchStream(index,refs,filters,excluded_faces))
+            if isinstance(self.face_stream, CombinedFaceStream):
+                self.freeze_faces()
         if mode == "browse":
             # Freeze membership and ordering on disk, not in Qt or Python.
             # New photos cannot move the boundary of an already viewed page.
@@ -82,6 +86,8 @@ class SearchSession:
             self.metadata_count = catalog.db.execute(
                 "SELECT count(*) FROM assets WHERE present=1 AND metadata_ready=1").fetchone()[0]
             self.exhausted = True
+        elif self.exhausted:
+            pass
         elif self.presentation_options.get('sort') in ('newest','oldest','name','added'):
             self.freeze_order(self.presentation_options['sort'])
         else:
@@ -89,6 +95,34 @@ class SearchSession:
         if self.presentation_options.get('stacks'):
             from .presentation import Presentation
             self.presentation = Presentation(self, self.presentation_options)
+
+    def freeze_faces(self):
+        """Resolve matches in bulk. Only open face portraits when explicitly requested."""
+        from .presentation import SORTS
+        order = SORTS.get(self.presentation_options.get('sort'), 'score DESC,id,face')
+        db = self.catalog.db
+        with db:
+            db.execute('CREATE TEMP TABLE live_hits(motion INTEGER PRIMARY KEY,photo INTEGER,version INTEGER)')
+            db.executemany('INSERT INTO live_hits VALUES(?,?,?)',
+                           ((m,p,v) for m,(p,v) in self.live_matches.items()))
+            db.execute('''CREATE TEMP TABLE matched_faces AS
+                SELECT coalesce(l.photo,r.asset_id) aid,coalesce(l.version,r.version) ver,r.face_score score,
+                    CASE WHEN l.photo IS NULL THEN r.unit_id END face,
+                    CASE WHEN l.photo IS NULL THEN f.unit_id END moment
+                FROM face_ranking r LEFT JOIN live_hits l ON l.motion=r.asset_id
+                LEFT JOIN face_units f ON f.face_id=r.unit_id''')
+            db.execute('''INSERT OR IGNORE INTO search_moments
+                SELECT moment,aid FROM matched_faces WHERE moment IS NOT NULL''')
+            db.execute('''INSERT INTO active_search(asset_id,file_version,face_score,face_id,unit_id,ordinal)
+                SELECT id,version,score,face,moment,row_number() OVER (ORDER BY '''+order+''')-1
+                FROM (SELECT *,row_number() OVER (PARTITION BY aid ORDER BY score DESC,face) pos
+                      FROM matched_faces) m CROSS JOIN assets a ON a.id=m.aid AND a.version=m.ver
+                WHERE m.pos=1 AND a.present=1 AND a.metadata_ready=1''')
+            for table in ('live_hits','matched_faces','face_ranking'):
+                db.execute('DROP TABLE temp.'+table)
+        self.ordinal = db.execute('SELECT count(*) FROM active_search').fetchone()[0]
+        self.exhausted = True
+        self.frozen = True
 
     def freeze_order(self, sort):
         """Sort the complete match set once, before pagination or grouping.
@@ -136,6 +170,7 @@ class SearchSession:
                 db.execute('UPDATE active_search SET ordinal=position FROM ordered_matches m WHERE active_search.asset_id=m.asset_id')
                 db.execute('DROP TABLE ordered_matches')
         self.ordinal = db.execute('SELECT count(*) FROM active_search').fetchone()[0]
+        self.frozen = True
 
     def configure_presentation(self, options):
         self.presentation_options = options
@@ -317,7 +352,7 @@ class SearchSession:
             where += " AND s.verdict=?"
             params.append(self.view_verdict)
         sql = " FROM active_search s JOIN assets a ON a.id=s.asset_id WHERE " + where
-        if self.exhausted and not self.view_verdict and self.presentation_options.get('sort') in ('newest','oldest','name','added'):
+        if self.frozen and not self.view_verdict:
             total = self.ordinal
             sql = " FROM active_search s INDEXED BY active_search_order CROSS JOIN assets a ON a.id=s.asset_id WHERE "+where
         else:
