@@ -14,6 +14,18 @@ final class SessionTests: XCTestCase {
             throw XCTSkip("Run bash test.sh with FA_INTEGRATION=1 for the loopback server.")
         }
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: file))
+        #if targetEnvironment(simulator)
+        if fixture.disposable {
+            let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+            try Data().write(to: folder.appendingPathComponent("FixtureReady"))
+            let ready = folder.appendingPathComponent("FixturePhotosReady")
+            for _ in 0..<120 {
+                if FileManager.default.fileExists(atPath: ready.path) { break }
+                try await Task.sleep(for: .milliseconds(250))
+            }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path))
+        }
+        #endif
         let base = "https://127.0.0.1:8743"
         let api = ArchiveAPI(try Endpoint(base, pin: fixture.pin))
         defer { api.close() }
@@ -99,8 +111,11 @@ final class SessionTests: XCTestCase {
         // Never enumerate a personal library, even when running locally.
         if fixture.disposable {
             let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
+            let add = PHPhotoLibrary.authorizationStatus(for: .addOnly)
+            print("test server Photos access", auth.rawValue, add.rawValue)
             XCTAssertEqual(auth, .authorized)
-            if auth == .authorized {
+            XCTAssertEqual(add, .authorized)
+            if auth == .authorized && add == .authorized {
                 let saved = try await fileOnServer.save(video: false)
                 let identifier = try XCTUnwrap(saved)
                 let fresh = try await upload.transfer(identifier) { _,_ in }

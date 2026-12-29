@@ -32,10 +32,21 @@ xcrun simctl boot "$sim" 2>/dev/null || xcrun simctl bootstatus "$sim" -b
 app="$dd/Build/Products/Debug-iphonesimulator/FotoArchive.app"
 "${build[@]}" -destination "id=$sim" -configuration Debug build-for-testing
 bid=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
-if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
-    xcrun simctl install "$sim" "$app"
-    xcrun simctl privacy "$sim" grant photos "$bid"
-    xcrun simctl privacy "$sim" grant photos-add "$bid"
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${FA_INTEGRATION:-0}" == 1 ]]; then
+    # Xcode installs the test host again when it starts XCTest. Wait for
+    # this installation, and grant read/write only on the fresh CI device.
+    (
+        for i in {1..360}; do
+            data=$(xcrun simctl get_app_container "$sim" "$bid" data 2>/dev/null || true)
+            if [[ -n "$data" && -e "$data/Documents/FixtureReady" ]]; then
+                xcrun simctl privacy "$sim" grant photos "$bid"
+                touch "$data/Documents/FixturePhotosReady"
+                echo "PhotoKit ready on disposable simulator"
+                exit 0
+            fi
+            sleep 2
+        done
+    ) &
 fi
 set +e
 xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -destination "id=$sim" \
