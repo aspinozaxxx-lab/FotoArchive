@@ -22,7 +22,7 @@ struct FotoArchiveApp: App {
             .tint(.glacier)
             .environment(\.locale, Locale(identifier: "ru_RU"))
             #if FA_FIXTURE && DEBUG && targetEnvironment(simulator)
-            .task { await PhotoKitTest.runIfRequested() }
+            .overlay { if ProcessInfo.processInfo.arguments.contains("--test-photos") { PhotoKitTest() } }
             #endif
         }
     }

@@ -7,3 +7,4 @@ Local.xcconfig
 *.p12
 .build/
 FotoArchiveTests/Fixture.json
+FotoArchiveUITests/Fixture.json
