@@ -128,7 +128,7 @@ final class ArchiveAPI: @unchecked Sendable {
     private func validate(_ response: URLResponse) throws {
         guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
         if http.statusCode == 401, response.url?.path != "/api/login" {
-            Task { @MainActor in expired?() }
+            Task { @MainActor in self.expired?() }
         }
         guard (200...299).contains(http.statusCode) else { throw ArchiveError.status(http.statusCode) }
     }

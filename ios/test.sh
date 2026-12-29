@@ -28,7 +28,6 @@ if [[ "${FA_INTEGRATION:-0}" == 1 ]]; then
 fi
 dd=$(mktemp -d)
 build=(xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -quiet)
-"${build[@]}" -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build
 xcrun simctl boot "$sim" 2>/dev/null || xcrun simctl bootstatus "$sim" -b
 set +e
 xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -destination "id=$sim" \
@@ -61,3 +60,4 @@ kill -0 "${result##* }"
 xcrun simctl io "$sim" screenshot "$dd/start.png"
 if [[ -n "${CI:-}" ]]; then sips --resampleWidth 460 "$dd/start.png" --out "$RUNNER_TEMP/FotoArchiveLaunch.png"; fi
 echo "Launch screenshot in $dd/start.png"
+"${build[@]}" -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build

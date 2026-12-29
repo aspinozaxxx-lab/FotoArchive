@@ -24,7 +24,7 @@ struct LibraryView: View {
                 .badge(queue.pendingCount)
         }
         .onChange(of: queue.revision) { _, _ in
-            if tab == 1 { phone.apply(Query()) }
+            if tab == 1 && phone.selected == nil { phone.apply(Query()) }
         }
         .onChange(of: tab) { _, value in
             if value == 1 { phone.apply(Query()) }
