@@ -28,6 +28,7 @@ jobs:
         working-directory: ios
         run: bash test.sh
       - name: Save simulator screenshots with synthetic data only
+        if: always()
         uses: actions/upload-artifact@v6
         with:
           name: FotoArchiveScreens

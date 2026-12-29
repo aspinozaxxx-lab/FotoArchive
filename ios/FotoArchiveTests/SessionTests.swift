@@ -2,11 +2,10 @@ import XCTest
 import UIKit
 import SwiftUI
 import AVFoundation
-import Photos
 @testable import FotoArchive
 
 final class SessionTests: XCTestCase {
-    struct Fixture: Decodable { let pin, password: String; let disposable: Bool }
+    struct Fixture: Decodable { let pin, password: String }
 
     @MainActor
     func testRealHTTPSAndResumption() async throws {
@@ -14,18 +13,6 @@ final class SessionTests: XCTestCase {
             throw XCTSkip("Run bash test.sh with FA_INTEGRATION=1 for the loopback server.")
         }
         let fixture = try JSONDecoder().decode(Fixture.self, from: Data(contentsOf: file))
-        #if targetEnvironment(simulator)
-        if fixture.disposable {
-            let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            try Data().write(to: folder.appendingPathComponent("FixtureReady"))
-            let ready = folder.appendingPathComponent("FixturePhotosReady")
-            for _ in 0..<120 {
-                if FileManager.default.fileExists(atPath: ready.path) { break }
-                try await Task.sleep(for: .milliseconds(250))
-            }
-            XCTAssertTrue(FileManager.default.fileExists(atPath: ready.path))
-        }
-        #endif
         let base = "https://127.0.0.1:8743"
         let api = ArchiveAPI(try Endpoint(base, pin: fixture.pin))
         defer { api.close() }
@@ -106,24 +93,6 @@ final class SessionTests: XCTestCase {
         let fileOnServer = try await Exported.fetch(item, from: api)
         defer { fileOnServer.clear() }
         XCTAssertEqual(try Data(contentsOf: fileOnServer.files[0]), bytes)
-        #if targetEnvironment(simulator)
-        // Only a throwaway CI simulator may add a new asset to Photos.
-        // Never enumerate a personal library, even when running locally.
-        if fixture.disposable {
-            let auth = PHPhotoLibrary.authorizationStatus(for: .readWrite)
-            let add = PHPhotoLibrary.authorizationStatus(for: .addOnly)
-            print("test server Photos access", auth.rawValue, add.rawValue)
-            XCTAssertEqual(auth, .authorized)
-            XCTAssertEqual(add, .authorized)
-            if auth == .authorized && add == .authorized {
-                let saved = try await fileOnServer.save(video: false)
-                let identifier = try XCTUnwrap(saved)
-                let fresh = try await upload.transfer(identifier) { _,_ in }
-                XCTAssertFalse(fresh, "PhotoKit must round-trip the exact original")
-                print("test server PhotoKit round trip OK")
-            }
-        }
-        #endif
         let motion = try await Exported.fetch(video, from: api)
         defer { motion.clear() }
         let paired = try Material.scan(file: motion.files[0], name: "Pair.MOV", role: "motion")

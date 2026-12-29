@@ -30,27 +30,12 @@ dd=$(mktemp -d)
 build=(xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -quiet)
 xcrun simctl boot "$sim" 2>/dev/null || xcrun simctl bootstatus "$sim" -b
 app="$dd/Build/Products/Debug-iphonesimulator/FotoArchive.app"
-"${build[@]}" -destination "id=$sim" -configuration Debug build-for-testing
+testargs=(-destination "id=$sim" -configuration Debug 'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) FA_FIXTURE')
+"${build[@]}" "${testargs[@]}" build-for-testing
 bid=$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")
-if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${FA_INTEGRATION:-0}" == 1 ]]; then
-    # Xcode installs the test host again when it starts XCTest. Wait for
-    # this installation, and grant read/write only on the fresh CI device.
-    (
-        for i in {1..360}; do
-            data=$(xcrun simctl get_app_container "$sim" "$bid" data 2>/dev/null || true)
-            if [[ -n "$data" && -e "$data/Documents/FixtureReady" ]]; then
-                xcrun simctl privacy "$sim" grant photos "$bid"
-                touch "$data/Documents/FixturePhotosReady"
-                echo "PhotoKit ready on disposable simulator"
-                exit 0
-            fi
-            sleep 2
-        done
-    ) &
-fi
 set +e
-xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" -destination "id=$sim" \
-    -parallel-testing-enabled NO -configuration Debug -resultBundlePath "$dd/Tests.xcresult" test-without-building 2>&1 \
+xcodebuild -project FotoArchive.xcodeproj -scheme FotoArchive -derivedDataPath "$dd" "${testargs[@]}" \
+    -parallel-testing-enabled NO -resultBundlePath "$dd/Tests.xcresult" test-without-building 2>&1 \
     | grep -E '^Test Suite|^Test Case|[Ee]rror:|FAILED|failed|Fatal error|unexpected|signal|Executed|timed out|XCTAssert|TEST |test server|Test session'
 status=${PIPESTATUS[0]}
 set -e
@@ -77,4 +62,20 @@ kill -0 "${result##* }"
 xcrun simctl io "$sim" screenshot "$dd/start.png"
 if [[ -n "${CI:-}" ]]; then sips --resampleWidth 460 "$dd/start.png" --out "$RUNNER_TEMP/FotoArchiveLaunch.png"; fi
 echo "Launch screenshot in $dd/start.png"
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted && "${FA_INTEGRATION:-0}" == 1 ]]; then
+    # Changing Photos permissions terminates an active process. Keep the
+    # test entirely separate from XCTest and grant before a fresh launch.
+    xcrun simctl terminate "$sim" "$bid"
+    xcrun simctl privacy "$sim" grant photos "$bid"
+    data=$(xcrun simctl get_app_container "$sim" "$bid" data)
+    cp "$ready" "$data/Documents/Disposable.json"
+    xcrun simctl launch "$sim" "$bid" --test-photos
+    for i in {1..90}; do
+        [[ -s "$data/Documents/Result.txt" ]] && break
+        sleep 1
+    done
+    echo "PhotoKit on disposable simulator"
+    cat "$data/Documents/Result.txt"
+    grep -q '^OK' "$data/Documents/Result.txt"
+fi
 "${build[@]}" -destination 'generic/platform=iOS' -configuration Release CODE_SIGNING_ALLOWED=NO build

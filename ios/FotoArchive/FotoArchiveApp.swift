@@ -21,6 +21,9 @@ struct FotoArchiveApp: App {
             .preferredColorScheme(.dark)
             .tint(.glacier)
             .environment(\.locale, Locale(identifier: "ru_RU"))
+            #if FA_FIXTURE && DEBUG && targetEnvironment(simulator)
+            .task { await PhotoKitTest.runIfRequested() }
+            #endif
         }
     }
 }
