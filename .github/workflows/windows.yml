@@ -34,7 +34,8 @@ jobs:
             requirements.lock
             requirements-web.txt
       - run: python -m venv .venv
-      - run: .venv\Scripts\python.exe -m pip install -q --only-binary=:all: -r requirements.lock -r requirements-web.txt PyStemmer==3.2.1
+      - run: >-
+          .venv\Scripts\python.exe -m pip install -q --only-binary=:all: -r requirements.lock -r requirements-web.txt PyStemmer==3.2.1
       - run: .venv\Scripts\python.exe -m pytest -q --tb=short tests
       - run: node --check webapp/app.js
       - name: Check standalone Windows package
