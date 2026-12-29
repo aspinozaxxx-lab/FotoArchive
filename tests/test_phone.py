@@ -7,6 +7,7 @@ import json
 import secrets
 import ssl
 import sqlite3
+from threading import Event
 
 import pytest
 from PIL import Image
@@ -34,6 +35,87 @@ def resource(data, name='В парке.JPG', role='main'):
 def inbox(tmp_path, monkeypatch):
     monkeypatch.setattr(phone, 'RESERVE', 0)
     return phone.PhoneInbox(tmp_path / 'phone')
+
+
+def publish(inbox, data, name='test.jpg'):
+    spec = dict(files=[resource(data, name)])
+    uid = inbox.begin(spec)['upload_id']
+    inbox.chunk(uid, 'main', 0, data)
+    return uid, inbox.finish(uid)['id']
+
+
+def test_original_is_durable_before_render_and_recovers(inbox, monkeypatch):
+    from fotoarchive import media
+    still = photo('HEIF')
+    with monkeypatch.context() as patch:
+        patch.setattr(media, 'open_rgb', lambda path: pytest.fail('decoded in foreground'))
+        patch.setattr(Image.Image, 'thumbnail', lambda *args: pytest.fail('resized in foreground'))
+        uid, aid = publish(inbox, still, 'original.heic')
+    folder = inbox._folder(uid, True)
+    assert not (folder / 'thumb.jpg').exists()
+    assert not (folder / 'preview.jpg').exists()
+    assert inbox.get('original', aid, 1)[0].read_bytes() == still
+    assert inbox.page(0, 10)['items'][0]['id'] == aid
+    assert inbox.finish(uid)['id'] == aid
+    restarted = phone.PhoneInbox(inbox.root)
+    assert restarted.render_next()
+    assert not restarted.render_next()
+    for kind in ('thumb', 'preview'):
+        with Image.open(restarted.get(kind, aid, 1)) as image:
+            image.verify()
+    assert restarted.get('original', aid, 1)[0].read_bytes() == still
+
+
+def test_slow_decoder_does_not_block_finish_or_repeat_work(inbox, monkeypatch):
+    from fotoarchive import media
+    started, release = Event(), Event()
+    real, calls = media.open_rgb, []
+
+    def blocked(path):
+        calls.append(path)
+        started.set()
+        assert release.wait(timeout=15)
+        return real(path)
+
+    monkeypatch.setattr(media, 'open_rgb', blocked)
+    _, first = publish(inbox, photo())
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        background = pool.submit(inbox.render_next)
+        try:
+            assert started.wait(timeout=5)
+            visible = pool.submit(inbox.get, 'thumb', first, 1)
+            other = pool.submit(publish, inbox, photo('HEIF'), 'other.heic')
+            _, second = other.result(timeout=5)
+            assert first != second and inbox.page(0, 10)['total'] == 2
+        finally:
+            release.set()
+        assert background.result() and visible.result().is_file()
+    assert len(calls) == 1
+    assert inbox.render_next() and not inbox.render_next()
+
+
+def test_renderer_failure_leaves_original_and_other_jobs_intact(inbox, monkeypatch):
+    data = photo()
+    uid, aid = publish(inbox, data)
+    folder = inbox._folder(uid, True)
+    _, other = publish(inbox, photo('HEIF'), 'other.heic')
+    with monkeypatch.context() as patch:
+        def broken(*args, **kwargs):
+            raise OSError('simulated disk failure')
+        patch.setattr(Image.Image, 'save', broken)
+        assert inbox.render_next()
+    assert not any(folder.glob('.render-*')) and not (folder / 'thumb.jpg').exists()
+    assert inbox.get('original', aid, 1)[0].read_bytes() == data
+    with pytest.raises(phone.TransferError, match='preview_pending'):
+        inbox.get('thumb', aid, 1)
+    assert inbox.render_next() and not inbox.render_next()
+    assert inbox.get('thumb', other, 1).is_file()
+    with sqlite3.connect(inbox.database) as db:
+        db.execute('UPDATE preview_jobs SET due=0')
+    db.close()
+    assert phone.PhoneInbox(inbox.root).render_next()
+    assert inbox.get('thumb', aid, 1).is_file()
+    assert inbox.get('original', aid, 1)[0].read_bytes() == data
 
 
 def test_validation_and_reserve(inbox, monkeypatch):

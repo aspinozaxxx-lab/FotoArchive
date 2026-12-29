@@ -163,6 +163,8 @@ def create_app(account,cfg):
     audits = ThreadPoolExecutor(1,thread_name_prefix='reconcile')
     checking = asyncio.Semaphore(2)
     imports = ThreadPoolExecutor(1,thread_name_prefix='phone')
+    previews = ThreadPoolExecutor(1,thread_name_prefix='phone-preview')
+    preview_wakeup = asyncio.Event()
     uploads = asyncio.Semaphore(3)
     waiting = asyncio.Semaphore(80)
 
@@ -318,14 +320,19 @@ def create_app(account,cfg):
                 fn = (partial(inbox.begin,data) if request.path.endswith('/begin') else
                       partial(inbox.finish,data.get('upload_id')))
             result = await asyncio.get_running_loop().run_in_executor(imports,fn)
+            if request.path == '/api/phone/finish':
+                preview_wakeup.set()
             return web.json_response(result)
 
     async def serve(request):
         args = request.match_info
         kind = args['kind']
-        pool = images if kind in ('preview','live','hover') else media
         asset_id,version = int(args['id']),int(args['version'])
         source = inbox if asset_id>=phone.BASE else files
+        # A fresh phone thumbnail may still need a decoder. Keep file workers
+        # available for paging, originals and the existing archive.
+        decode = kind in ('preview','live','hover') or (source is inbox and kind == 'thumb')
+        pool = images if decode else media
         if kind=='tiny':
             data = await asyncio.get_running_loop().run_in_executor(images,tiny_image,source,asset_id,version)
             return web.Response(body=data,content_type='image/jpeg')
@@ -347,17 +354,36 @@ def create_app(account,cfg):
 
     warming = []
 
+    async def render_previews():
+        loop = asyncio.get_running_loop()
+        while True:
+            preview_wakeup.clear()
+            try:
+                if await loop.run_in_executor(previews, inbox.render_next):
+                    # Let interactive reads acquire the decoder between jobs.
+                    await asyncio.sleep(0.02)
+                    continue
+            except Exception as exc:
+                LOG.warning('Phone preview worker error (%s)', type(exc).__name__)
+            try:
+                await asyncio.wait_for(preview_wakeup.wait(), timeout=20)
+            except asyncio.TimeoutError:
+                pass
+
     async def lifecycle(app):
         loop = asyncio.get_running_loop()
         warm = loop.run_in_executor(views,reader.page,{})
+        worker = asyncio.create_task(render_previews())
         yield
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
         await asyncio.gather(warm,*warming,return_exceptions=True)
         await loop.run_in_executor(views,reader.close)
         await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)
         maps.close()
         await loop.run_in_executor(audits,reconcile.close)
-        for pool in (views,media,images,search,navigation,cartography,exports,imports,audits):
+        for pool in (views,media,images,search,navigation,cartography,exports,imports,audits,previews):
             pool.shutdown(cancel_futures=True)
 
     app = web.Application(client_max_size=65536,middlewares=[gate])

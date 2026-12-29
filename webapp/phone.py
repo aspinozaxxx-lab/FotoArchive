@@ -1,18 +1,20 @@
 """Resumable imports from Photos. A received Live Photo is one atomic item.
 
 The desktop snapshot and its read-only originals are never modified. The
-single web worker serializes writes; readers only see published directories.
+import worker publishes checked originals. A separate worker builds previews.
 """
 from contextlib import closing
 from datetime import datetime
 import errno
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import tempfile
 from threading import Lock
 import time
 
@@ -81,9 +83,9 @@ def sync_dir(folder):
             os.close(fd)
 
 
-def read_resource(path):
-    """Only decode camera media. Never feed an arbitrary playlist to FFmpeg."""
-    from fotoarchive.media import read_media
+def inspect_resource(path):
+    """Validate the container and metadata before publishing either half of a pair."""
+    from fotoarchive.media import metadata_from_image, read_media
     from PIL import Image
     if path.suffix in MOVIES:
         import av
@@ -105,7 +107,16 @@ def read_resource(path):
                 raise ValueError('image size')
             if Image.registered_extensions().get(path.suffix) != image.format:
                 raise ValueError('image format')
-    return read_media(path)
+            # Pixel decoding (especially HEVC) belongs to the preview job.
+            if image.format in ('JPEG', 'HEIF', 'AVIF'):
+                data = metadata_from_image(image, load_pixels=False)
+                image.verify()
+                return data
+    # Keep the existing decoder validation for movies, RAW and other formats.
+    # This also verifies the duration and decodability of Live Photo motion.
+    data, poster = read_media(path)
+    poster.close()
+    return data
 
 
 class PhoneInbox:
@@ -113,6 +124,7 @@ class PhoneInbox:
         self.root = Path(root)
         self.database = self.root / 'imports.sqlite3'
         self.writer = Lock()
+        self.render_lock = Lock()
         self.init_lock = Lock()
         self.initialized = False
         self.video_locks = [Lock() for _ in range(8)]
@@ -132,6 +144,10 @@ class PhoneInbox:
                             CREATE INDEX IF NOT EXISTS pending ON imports(updated) WHERE item IS NULL;
                             CREATE INDEX IF NOT EXISTS phone_main ON imports(json_extract(spec,'$.parts.main.sha256')) WHERE item IS NOT NULL;
                             CREATE INDEX IF NOT EXISTS phone_motion ON imports(json_extract(spec,'$.parts.motion.sha256')) WHERE item IS NOT NULL;
+                            CREATE TABLE IF NOT EXISTS preview_jobs(
+                                id INTEGER PRIMARY KEY, due INTEGER NOT NULL DEFAULT 0,
+                                failures INTEGER NOT NULL DEFAULT 0);
+                            CREATE INDEX IF NOT EXISTS preview_due ON preview_jobs(due,id);
                         ''')
                     self.initialized = True
         db = sqlite3.connect(self.database, isolation_level=None)
@@ -158,10 +174,17 @@ class PhoneInbox:
             self._publish(db, row['uid'], item)
             return item
 
-    @staticmethod
-    def _publish(db, uid, item):
-        db.execute('UPDATE imports SET item=?,updated=? WHERE uid=?',
-                   (json.dumps(item), int(time.time()), uid))
+    def _publish(self, db, uid, item):
+        # A committed original and its preview job always survive together.
+        # The same code recovers a rename that preceded a process restart.
+        folder = self._folder(uid, True)
+        needs_render = not all((folder / name).is_file() for name in ('preview.jpg', 'thumb.jpg'))
+        db.execute('BEGIN IMMEDIATE')
+        with db:
+            db.execute('UPDATE imports SET item=?,updated=? WHERE uid=?',
+                       (json.dumps(item), int(time.time()), uid))
+            if needs_render:
+                db.execute('INSERT OR IGNORE INTO preview_jobs(id) SELECT id FROM imports WHERE uid=?', (uid,))
 
     def _expire(self, db):
         # Only unfinished parts can expire. Never remove a published original.
@@ -263,22 +286,14 @@ class PhoneInbox:
         video = main['ext'] in MOVIES
         try:
             if 'motion' in parts:
-                motion, poster = read_resource(paths['motion'])
-                poster.close()
+                motion = inspect_resource(paths['motion'])
                 if motion['duration_ms'] > 60000:
                     raise ValueError('motion too long')
-            meta, poster = read_resource(paths['main'])
+            meta = inspect_resource(paths['main'])
         except Exception as exc:
             if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EIO):
                 raise
             raise TransferError(422, 'unreadable_media') from exc
-        with poster:
-            for name, side in [('preview', 2560), ('thumb', 448)]:
-                poster.thumbnail((side, side))
-                with (stage / (name + '.jpg')).open('wb') as stream:
-                    poster.save(stream, format='JPEG', quality=89)
-                    stream.flush()
-                    os.fsync(stream.fileno())
         aid = BASE + 2 * row['id']
         item = dict(id=aid, version=1, folder='С iPhone', filename=main['filename'],
                     extension=main['ext'], media_kind='video' if video else 'photo',
@@ -297,6 +312,48 @@ class PhoneInbox:
         stage.rename(final)
         sync_dir(final.parent)
         return item
+
+    def render_next(self):
+        """One persistent job at a time, including unfinished work after restart."""
+        if not self.database.is_file():
+            return False
+        with closing(self._open()) as db:
+            row = db.execute('''SELECT imports.* FROM preview_jobs JOIN imports USING(id)
+                                WHERE due<=? ORDER BY due,id LIMIT 1''', (int(time.time()),)).fetchone()
+        if row is None:
+            return False
+        try:
+            self._render(row)
+        except TransferError as exc:
+            logging.getLogger(__name__).warning('Phone preview postponed (%d)', exc.status)
+        return True
+
+    def _render(self, row):
+        # A visible tile can jump the backlog. No decoder or waiting reader
+        # holds the upload lock, an SQLite transaction or the event loop.
+        from fotoarchive.media import open_rgb
+        folder = self._folder(row['uid'], True)
+        with self.render_lock, closing(self._open()) as db:
+            job = db.execute('SELECT due FROM preview_jobs WHERE id=?', (row['id'],)).fetchone()
+            if job and job['due'] > time.time():
+                raise TransferError(503, 'preview_pending')
+            try:
+                if not all((folder / name).is_file() for name in ('preview.jpg', 'thumb.jpg')):
+                    main = json.loads(row['spec'])['parts']['main']
+                    path = safe_file(folder / ('main' + main['ext']), folder, PHOTOS | MOVIES)
+                    check_space(folder, 16 * 1024**2)
+                    with open_rgb(path) as poster:
+                        for name, side in [('preview.jpg', 2560), ('thumb.jpg', 448)]:
+                            poster.thumbnail((side, side))
+                            _save_preview(poster, folder / name)
+                    sync_dir(folder)
+            except Exception as exc:
+                db.execute('''INSERT INTO preview_jobs(id,due,failures) VALUES(?,?,1)
+                              ON CONFLICT(id) DO UPDATE SET failures=failures+1,
+                              due=?+min(3600,30 << min(failures+1,7))''',
+                           (row['id'], int(time.time())+30, int(time.time())))
+                raise TransferError(503, 'preview_pending') from exc
+            db.execute('DELETE FROM preview_jobs WHERE id=?', (row['id'],))
 
     def page(self, offset, limit):
         number(offset, 0, 10000000)
@@ -326,6 +383,8 @@ class PhoneInbox:
         if kind == 'details' and not motion:
             return {k: v for k, v in item.items() if v is not None} | {'faces': []}
         if kind in ('thumb', 'preview') and not motion:
+            if not (folder / (kind + '.jpg')).is_file():
+                self._render(row)
             return safe_file(folder / (kind + '.jpg'), folder, {'.jpg'})
         path = safe_file(folder / (role + part['ext']), folder, MOVIES | PHOTOS)
         st = path.stat()
@@ -342,3 +401,16 @@ class PhoneInbox:
                 target = self.root / 'live'
                 return safe_file(preview(path, info, target, small=kind == 'hover'), target, {'.mp4'})
         raise FileNotFoundError
+
+
+def _save_preview(image, target):
+    stream = tempfile.NamedTemporaryFile(dir=target.parent, prefix='.render-', delete=False)
+    temp = Path(stream.name)
+    try:
+        with stream:
+            image.save(stream, format='JPEG', quality=89)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temp, target)
+    finally:
+        temp.unlink(missing_ok=True)

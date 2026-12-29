@@ -116,7 +116,7 @@ def visual_path(asset, cfg=None):
     return PreviewCache(directory, budget).get(asset)
 
 
-def metadata_from_image(im: Image.Image) -> dict:
+def metadata_from_image(im: Image.Image, *, load_pixels=True) -> dict:
     from .live_photos import photo_id
     exif = im.getexif()
     try:
@@ -132,7 +132,8 @@ def metadata_from_image(im: Image.Image) -> dict:
     width, height = im.size
     if tags.get(274) in (5, 6, 7, 8):
         width, height = height, width
-    im.load()
+    if load_pixels:
+        im.load()
     return {"width": width, "height": height, "captured_at": captured, "live_content_id": photo_id(tags.get(37500)),
             "date_raw": date_raw, "date_offset": str(tags.get(36881, "")),
             "camera": " ".join(str(tags.get(t, "")).strip().strip("\x00") for t in (271, 272)).strip(),
