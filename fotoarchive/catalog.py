@@ -613,7 +613,7 @@ class Catalog:
         where, params = display_sql(self,filters)
         literal = '"' + query.strip().replace('"', '""') + '"'
         yield from self.db.execute(
-            f"SELECT a.id,a.version,NULL FROM asset_names JOIN assets a ON a.id=asset_names.rowid WHERE asset_names MATCH ? AND {where}",
+            f"SELECT a.id,a.version,NULL FROM asset_names CROSS JOIN assets a ON a.id=asset_names.rowid WHERE asset_names MATCH ? AND {where}",
             [literal] + params)
 
     def name_matches(self, query: str, filters: Filters, limit=200, offset=0):
@@ -623,7 +623,7 @@ class Catalog:
         where, params = display_sql(self,filters)
         literal = '"' + query.strip().replace('"', '""') + '"'
         return [dict(row) for row in self.db.execute(
-            f"SELECT a.* FROM asset_names JOIN assets a ON a.id=asset_names.rowid WHERE asset_names MATCH ? AND {where} ORDER BY a.id LIMIT ? OFFSET ?",
+            f"SELECT a.* FROM asset_names CROSS JOIN assets a ON a.id=asset_names.rowid WHERE asset_names MATCH ? AND {where} ORDER BY a.id LIMIT ? OFFSET ?",
             [literal] + params + [limit, offset])]
 
     def facets(self):
