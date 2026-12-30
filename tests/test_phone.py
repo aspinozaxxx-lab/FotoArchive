@@ -74,6 +74,29 @@ def test_original_is_durable_before_render_and_recovers(inbox, monkeypatch):
     assert restarted.get('original', aid, 1)[0].read_bytes() == still
 
 
+@pytest.mark.parametrize('fmt, name', [('JPEG', 'gps.jpg'), ('HEIF', 'gps.heic')])
+def test_photo_coordinates_only_in_details_even_after_restart(inbox, fmt, name, monkeypatch):
+    from fotoarchive import location, media
+    from PIL.TiffImagePlugin import IFDRational
+    exif = Image.Exif()
+    exif[34853] = {1: 'S', 2: tuple(map(IFDRational, [12, 30, 0])),
+                   3: 'W', 4: tuple(map(IFDRational, [45, 15, 0]))}
+    buf = BytesIO()
+    Image.new('RGB', (40, 30), 'teal').save(buf, fmt, exif=exif)
+    _, aid = publish(inbox, buf.getvalue(), name)
+    restarted = phone.PhoneInbox(inbox.root)
+    assert not {'latitude', 'longitude'} & restarted.page(0, 10)['items'][0].keys()
+    details = restarted.get('details', aid, 1)
+    assert (details['latitude'], details['longitude']) == (-12.5, -45.25)
+    assert 'geo_json' not in details
+    assert restarted.get('original', aid, 1)[0].read_bytes() == buf.getvalue()
+    def broken(path):
+        raise ValueError('bad EXIF')
+    monkeypatch.setattr(location, 'extract_location', broken)
+    fallback = restarted.get('details', aid, 1)
+    assert fallback['filename'] == name and 'latitude' not in fallback
+
+
 def test_slow_decoder_does_not_block_finish_or_repeat_work(inbox, monkeypatch):
     from fotoarchive import media
     started, release = Event(), Event()

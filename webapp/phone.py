@@ -18,7 +18,7 @@ import tempfile
 from threading import Lock
 import time
 
-from .library import CARD, number, project, safe_file, string
+from .library import CARD, detail_coordinates, number, project, safe_file, string
 
 BASE = 10**12
 CHUNK = 4 * 1024**2
@@ -556,6 +556,18 @@ class PhoneInbox:
         if kind == 'details' and not motion:
             if not item.get('captured_at'):
                 item['captured_at'] = json.loads(row['spec']).get('captured_at') or None
+            # Existing imports, too, have their GPS in the untouched original.
+            # Only read it on demand, outside the upload and thumbnail paths.
+            if part['ext'] in PHOTOS:
+                try:
+                    from fotoarchive import media  # register the HEIF opener after a restart
+                    from fotoarchive.location import extract_location
+                    path = safe_file(folder / ('main' + part['ext']), folder, PHOTOS)
+                    if path.stat().st_size == part['size']:
+                        item.update(detail_coordinates(extract_location(path)))
+                except Exception:
+                    # Malformed optional metadata must not hide the rest of the details.
+                    pass
             return {k: v for k, v in item.items() if v is not None} | {'faces': []}
         if kind in ('thumb', 'preview') and not motion:
             if not (folder / (kind + '.jpg')).is_file():

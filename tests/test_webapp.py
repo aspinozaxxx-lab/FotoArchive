@@ -21,6 +21,25 @@ from webapp.setup import configure
 from test_workspace_v07 import catalog
 
 
+def test_details_show_one_effective_point_without_adding_gps_to_cards(catalog):
+    with catalog.db:
+        catalog.db.execute('UPDATE assets SET latitude=0,longitude=-12.25 WHERE id IN (1,2)')
+        catalog.db.execute('UPDATE assets SET user_latitude=42,user_longitude=23 WHERE id=2')
+        catalog.db.execute('UPDATE assets SET user_latitude=-56.0,user_longitude=38.0 WHERE id=3')
+        catalog.db.execute('UPDATE assets SET latitude=91,longitude=40 WHERE id=4')
+        catalog.db.execute('UPDATE assets SET latitude=12,longitude=NULL WHERE id=5')
+    files = Files(catalog.cfg)
+    for aid, coords in [(1, (0, -12.25)), (2, (42, 23)), (3, (-56, 38))]:
+        details = files.get('details', aid, 1)
+        assert (details['latitude'], details['longitude']) == coords
+        assert not {'user_latitude', 'user_longitude', 'geo_json'} & details.keys()
+    for aid in (4, 5):
+        assert not {'latitude', 'longitude'} & files.get('details', aid, 1).keys()
+    with closing(Library(catalog.cfg)) as app:
+        cards = app.page(dict(stacks=False))['items']
+        assert cards and all(not {'latitude', 'longitude'} & card.keys() for card in cards)
+
+
 def test_map_includes_manual_coordinates_combines_filters_and_releases(catalog):
     with catalog.db:
         catalog.db.execute('UPDATE assets SET latitude=55.5,longitude=37.5 WHERE id IN (1,2,7)')

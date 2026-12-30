@@ -64,6 +64,16 @@ def project(row,keys):
     return {k:row[k] for k in keys if k in row and row[k] not in ('',None)}
 
 
+def detail_coordinates(item):
+    """Return one valid point for the details view. Prefer the user's correction."""
+    for prefix in ('user_', ''):
+        lat, lon = item.get(prefix + 'latitude'), item.get(prefix + 'longitude')
+        if (type(lat) in (float, int) and -90 <= lat <= 90 and
+                type(lon) in (float, int) and -180 <= lon <= 180):
+            return dict(latitude=lat, longitude=lon)
+    return {}
+
+
 def mounted_path(stored, original_root, mount):
     """Translate a Windows snapshot at read time. safe_file checks the resolved path."""
     if not stored or not original_root:
@@ -133,7 +143,7 @@ class Files:
                 from fotoarchive.live_photos import decorate
                 item = cat.media_units.asset_at(row)
                 decorate(cat,[item])
-                result = project(item,DETAIL)
+                result = project(item,DETAIL) | detail_coordinates(item)
                 unit = item.get('unit_id')
                 if row['media_kind']=='photo' or unit:
                     result['faces'] = [project(f,('id','box')) for f in cat.faces_for(asset_id,unit)]
