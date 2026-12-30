@@ -192,8 +192,10 @@ def create_app(account,cfg):
             raise web.HTTPNotFound()
         except people.PersonChanged:
             raise web.HTTPConflict()
+        except phone.InvalidResource as exc:
+            return web.json_response(exc.problem.response(),status=exc.problem.status)
         except phone.TransferError as exc:
-            return web.json_response({'error':str(exc)},status=exc.status)
+            return web.json_response(exc.response(),status=exc.status)
         except OSError as exc:
             if exc.errno in (errno.ENOSPC,errno.EDQUOT):
                 raise web.HTTPInsufficientStorage()
@@ -222,6 +224,8 @@ def create_app(account,cfg):
             if any(data.get(k) for k in ('q','similar','people','examples')):
                 pool = search
             fn = partial((ranked if pool is search else reader).page,data)
+            if pool is views and data.get('include_phone') is True:
+                fn = partial(inbox.catalog_page,reader,data)
         elif action=='person':
             pool = navigation
             pid = string(await body(request),'id',64)

@@ -171,6 +171,77 @@ def test_bad_chunk_recovery_publish_and_replay(inbox):
         inbox.chunk(uid, 'main', 0, b'x')
 
 
+def test_failure_codes_do_not_expose_names_or_media(inbox):
+    movie = b'not a movie'
+    still = photo()
+    files = [resource(still), resource(movie, "private.MOV", "motion")]
+    uid = inbox.begin(dict(files=files))["upload_id"]
+    inbox.chunk(uid, 'main', 0, still)
+    inbox.chunk(uid, 'motion', 0, movie)
+    with pytest.raises(phone.TransferError) as err:
+        inbox.finish(uid)
+    assert err.value.response() == dict(error='unreadable_media', role='motion', detail='invalid_container')
+    assert inbox.page(0, 5)['total'] == 0
+    with pytest.raises(phone.TransferError) as err:
+        publish(inbox, still, "private.HEIC")
+    assert err.value.response() == dict(error='unreadable_media', role='main', detail='format_mismatch')
+
+
+def test_readable_file_with_bad_tags_and_photokit_date(inbox, monkeypatch):
+    from fotoarchive import media
+    def broken(*args, **kwargs):
+        raise ValueError('bad date')
+    monkeypatch.setattr(media, 'metadata_from_image', broken)
+    date = '2026-03-15T10:21:29'
+    data = photo()
+    uid = inbox.begin(dict(files=[resource(data)], captured_at=date))['upload_id']
+    inbox.chunk(uid, 'main', 0, data)
+    aid = inbox.finish(uid)['id']
+    assert inbox.page(0, 5)['items'][0]['captured_at'] == date
+    assert inbox.get('original', aid, 1)[0].read_bytes() == data
+    assert inbox.render_next()
+
+
+def test_phone_and_catalog_have_stable_mixed_pages(inbox):
+    class Archive:
+        def page(self, data):
+            ordered = list(range(1, 21))
+            if data['sort'] in ('newest', 'added'):
+                ordered.reverse()
+            start = data.get('offset', 0)
+            items = [dict(id=i, filename=f'a{i:02}.jpg', captured_at=f'2026-03-{i:02}T00:00:00')
+                     for i in ordered[start:start+data['limit']]]
+            return dict(items=items, total=20, files=26, offset=start, more=False)
+    reader = Archive()
+    for day in (14, 2, 20, 1, 22):
+        data = photo()+bytes([day])
+        uid = inbox.begin(dict(files=[resource(data, f'b{day:02}.jpg')],
+                               captured_at=f'2026-03-{day:02}T00:00:00'))['upload_id']
+        inbox.chunk(uid, 'main', 0, data)
+        inbox.finish(uid)
+        # Older versions left the capture date null for files without EXIF.
+        with sqlite3.connect(inbox.database) as db:
+            db.execute("UPDATE imports SET item=json_set(item,'$.captured_at',NULL) WHERE uid=?", (uid,))
+        db.close()
+    assert inbox.page(0, 1)['items'][0]['captured_at'].startswith('2026-03-22')
+    for order in ('newest', 'oldest', 'added', 'name'):
+        full = inbox.catalog_page(reader, dict(sort=order, limit=72, offset=0))
+        assert (full['total'], full['files'], full['phone_total']) == (25, 31, 5)
+        assert len({item['id'] for item in full['items']}) == 25
+        if order == 'newest':
+            assert full['items'][0]['captured_at'].startswith('2026-03-22')
+        for size in (1, 3, 10):
+            items = []
+            for start in range(0, 29, size):
+                result = inbox.catalog_page(reader, dict(sort=order, limit=size, offset=start))
+                items += result['items']
+                assert result['more'] == (start + size < 25)
+            assert items == full['items']
+        assert inbox.catalog_page(reader, dict(sort=order, limit=5, q='x'))['total'] == 20
+        assert inbox.catalog_page(reader, dict(sort=order, limit=5, media_kind='video'))['phone_total'] == 0
+        assert inbox.catalog_page(reader, dict(sort=order, limit=5, date_from='2026-03-20'))['phone_total'] == 2
+
+
 def test_video_pagination_and_invalid_media(inbox, tmp_path):
     for bad, filename in [(b'#EXTM3U\nfile:///tmp/x', 'bad.mov'), (b'bad', 'bad.jpg'), (photo(), 'bad.heic')]:
         uid = inbox.begin(dict(files=[resource(bad,filename)]))['upload_id']
@@ -231,6 +302,10 @@ def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
                 assert (await post('login',dict(user='user',password=pw))).status == 200
                 assert (await post('phone/check',dict(items=[spec]*65))).status == 400
                 assert (await post('phone/check',dict(items=[dict(files=[])]))).status == 400
+                for bad, reason in [('a.AVI','unsupported_format'), ('../a.png','invalid_filename')]:
+                    failure = await post('phone/begin',dict(files=[spec['files'][0] | {'filename':bad}]))
+                    assert failure.status == 400
+                    assert await failure.json() == dict(error=reason, role='main')
                 begin = await (await post('phone/begin',spec)).json()
                 assert begin['offsets'] == {'main':0,'motion':0}
                 uid = begin['upload_id']
@@ -254,6 +329,11 @@ def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
                 assert page['total'] == 1 and not page['more']
                 item = page['items'][0]
                 assert item['media_kind'] == 'photo' and item['live_id'] == aid+1
+                legacy = await (await post('page', dict(sort='added', limit=4))).json()
+                mixed = await (await post('page', dict(sort='added', limit=4, include_phone=True))).json()
+                assert mixed['phone_total'] == 1 and mixed['items'][0]['id'] == aid
+                assert mixed['total'] == legacy['total']+1 and mixed['files'] == legacy['files']+1
+                assert all(x['id'] != aid for x in legacy['items'])
                 assert (await (await get(f'/media/details/{aid}/1')).json())['filename'] == 'Парк.HEIC'
                 assert (await (await post('phone/check',dict(items=[spec]))).json())=={'results':['inbox']}
                 assert (await (await post('phone/check',dict(items=[dict(files=[resource(movie)])]))).json())=={'results':['inbox']}

@@ -27,11 +27,28 @@ MOVIES = {'.mov', '.mp4', '.m4v'}
 PHOTOS = {'.heif', '.heic', '.jpeg', '.jpg', '.png', '.gif', '.webp', '.dng',
           '.avif', '.tif', '.tiff', '.bmp'}
 DIGEST = re.compile('[a-f0-9]{64}')
+CAPTURE = "coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),'')"
+ASCII_FOLD = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 
 
 class TransferError(Exception):
-    def __init__(self, status, reason):
+    def __init__(self, status, reason, *, role=None, detail=None):
         self.status = status
+        self.role = role
+        self.detail = detail
+        super().__init__(reason)
+
+    def response(self):
+        return {k: v for k, v in (('error', str(self)), ('role', self.role), ('detail', self.detail)) if v}
+
+
+class MediaRejection(ValueError):
+    """Fixed diagnostic codes only. No exception messages, filenames or paths."""
+
+
+class InvalidResource(ValueError):
+    def __init__(self, role, reason):
+        self.problem = TransferError(400, reason, role=role)
         super().__init__(reason)
 
 
@@ -50,12 +67,17 @@ def manifest(data):
         if not isinstance(entry, dict):
             raise ValueError('resource')
         role = string(entry, 'role')
-        filename = string(entry, 'filename', 250)
+        if role not in ('main', 'motion') or role in parts:
+            raise ValueError('role')
+        try:
+            filename = string(entry, 'filename', 250)
+        except ValueError as exc:
+            raise InvalidResource(role, 'invalid_filename') from exc
         ext = Path(filename).suffix.lower()
-        if (role not in ('main', 'motion') or role in parts or not filename
-                or any(c in filename for c in '/\\:*?"<>|') or filename.startswith('.')
-                or ext not in (MOVIES | PHOTOS if role == 'main' else {'.mov'})):
-            raise ValueError('role or filename')
+        if not filename or any(c in filename for c in '/\\:*?"<>|') or filename.startswith('.'):
+            raise InvalidResource(role, 'invalid_filename')
+        if ext not in (MOVIES | PHOTOS if role == 'main' else {'.mov'}):
+            raise InvalidResource(role, 'unsupported_format')
         parts[role] = dict(filename=filename, ext=ext, size=number(entry.get('size'), 1, 128 * 1024**3),
                            sha256=digest(string(entry, 'sha256', 64).lower()))
     if 'main' not in parts or ('motion' in parts and parts['main']['ext'] in MOVIES):
@@ -91,25 +113,33 @@ def inspect_resource(path):
         import av
         with path.open('rb') as stream:
             if stream.read(8)[4:] not in (b'ftyp', b'wide', b'mdat', b'moov', b'free'):
-                raise ValueError('movie')
+                raise MediaRejection('invalid_container')
             stream.seek(0)
             with av.open(stream, format='mov', options={'enable_drefs': '0'}) as container:
-                video = next(iter(container.streams.video))
+                video = next(iter(container.streams.video), None)
+                if video is None:
+                    raise MediaRejection('no_video')
                 if not 0 < video.width * video.height <= 64_000_000:
-                    raise ValueError('frame size')
+                    raise MediaRejection('invalid_dimensions')
     elif path.suffix == '.dng':
         with path.open('rb') as stream:
             if stream.read(4) not in (b'II*\0', b'MM\0*'):
-                raise ValueError('raw')
+                raise MediaRejection('invalid_container')
     else:
         with Image.open(path, formats=('JPEG', 'PNG', 'GIF', 'WEBP', 'BMP', 'HEIF', 'TIFF', 'AVIF')) as image:
             if image.width * image.height > 100_000_000:
-                raise ValueError('image size')
+                raise MediaRejection('invalid_dimensions')
             if Image.registered_extensions().get(path.suffix) != image.format:
-                raise ValueError('image format')
+                raise MediaRejection('format_mismatch')
             # Pixel decoding (especially HEVC) belongs to the preview job.
             if image.format in ('JPEG', 'HEIF', 'AVIF'):
-                data = metadata_from_image(image, load_pixels=False)
+                try:
+                    data = metadata_from_image(image, load_pixels=False)
+                except (ValueError, KeyError, TypeError, OverflowError, SyntaxError):
+                    # Camera tags are optional. A broken EXIF field alone must
+                    # not prevent a readable, verified image from arriving.
+                    image.load()
+                    return dict(width=image.width, height=image.height)
                 image.verify()
                 return data
     # Keep the existing decoder validation for movies, RAW and other formats.
@@ -148,6 +178,9 @@ class PhoneInbox:
                                 id INTEGER PRIMARY KEY, due INTEGER NOT NULL DEFAULT 0,
                                 failures INTEGER NOT NULL DEFAULT 0);
                             CREATE INDEX IF NOT EXISTS preview_due ON preview_jobs(due,id);
+                            CREATE INDEX IF NOT EXISTS phone_taken ON imports(
+                                coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),''),
+                                id) WHERE item IS NOT NULL;
                         ''')
                     self.initialized = True
         db = sqlite3.connect(self.database, isolation_level=None)
@@ -281,24 +314,30 @@ class PhoneInbox:
                 actual = hashlib.file_digest(stream, 'sha256').hexdigest()
             if actual != parts[name]['sha256']:
                 path.unlink()
-                raise TransferError(422, 'checksum')
+                raise TransferError(422, 'checksum', role=name)
         main = parts['main']
         video = main['ext'] in MOVIES
+        role = 'motion' if 'motion' in parts else 'main'
         try:
             if 'motion' in parts:
                 motion = inspect_resource(paths['motion'])
                 if motion['duration_ms'] > 60000:
-                    raise ValueError('motion too long')
+                    raise MediaRejection('motion_too_long')
+                role = 'main'
             meta = inspect_resource(paths['main'])
+        except MediaRejection as exc:
+            raise TransferError(422, 'unreadable_media', role=role, detail=str(exc)) from exc
+        except ImportError as exc:
+            raise TransferError(503, 'decoder_unavailable', role=role) from exc
         except Exception as exc:
             if isinstance(exc, OSError) and exc.errno in (errno.ENOSPC, errno.EIO):
                 raise
-            raise TransferError(422, 'unreadable_media') from exc
+            raise TransferError(422, 'unreadable_media', role=role) from exc
         aid = BASE + 2 * row['id']
         item = dict(id=aid, version=1, folder='С iPhone', filename=main['filename'],
                     extension=main['ext'], media_kind='video' if video else 'photo',
                     width=meta['width'], height=meta['height'], size=main['size'],
-                    captured_at=meta.get('captured_at') or (spec['captured_at'] if video else None),
+                    captured_at=meta.get('captured_at') or spec.get('captured_at') or None,
                     duration_ms=meta.get('duration_ms') or 0, camera=meta.get('camera') or '',
                     timestamp_ms=0, stack_count=1, stack_expanded=False)
         if 'motion' in parts:
@@ -361,10 +400,96 @@ class PhoneInbox:
         with closing(self._open()) as db:
             db.execute('BEGIN')
             total = db.execute('SELECT count(*) FROM imports WHERE item IS NOT NULL').fetchone()[0]
-            rows = db.execute('SELECT item FROM imports WHERE item IS NOT NULL ORDER BY id DESC LIMIT ? OFFSET ?',
+            rows = db.execute(f'SELECT item,{CAPTURE} FROM imports WHERE item IS NOT NULL ORDER BY id DESC LIMIT ? OFFSET ?',
                               (limit, offset))
-            items = [project(json.loads(r[0]), CARD + ('live_filename',)) for r in rows]
+            items = [self._card(r) for r in rows]
         return dict(items=items, total=total, files=total, more=offset + len(items) < total, offset=offset)
+
+    @staticmethod
+    def _card(row):
+        data = json.loads(row[0])
+        if row[1]:
+            data['captured_at'] = row[1]
+        return project(data, CARD + ('live_filename',))
+
+    def catalog_page(self, library, data):
+        """Merge two read-only views. Keep the desktop snapshot and search index untouched."""
+        base = library.page(data)
+        if any(data.get(k) for k in ('q', 'people', 'examples', 'similar', 'collection_id', 'folder',
+                                     'place', 'geo_bounds', 'has_gps', 'rejected')):
+            return base
+        if not self.database.is_file():
+            return base | {'phone_total': 0}
+        sort = data.get('sort') or 'newest'
+        if sort == 'relevance':
+            sort = 'newest'
+        order = {'newest': CAPTURE+' DESC,id DESC', 'oldest': CAPTURE+',id',
+                 'name': "json_extract(item,'$.filename') COLLATE NOCASE,id", 'added': 'id DESC'}[sort]
+        criteria = ['item IS NOT NULL']
+        params = []
+        for field in ('media_kind', 'extension', 'camera'):
+            if data.get(field):
+                criteria.append(f"json_extract(item,'$.{field}')=?")
+                params.append(data[field])
+        if data.get('unknown_date') is True:
+            criteria.append(CAPTURE+"=''")
+        else:
+            for key, op in (('date_from', '>='), ('date_to', '<=')):
+                if data.get(key):
+                    criteria.append(f"({CAPTURE}<>'' AND substr({CAPTURE},1,10){op}?)")
+                    params.append(data[key])
+        where = ' AND '.join(criteria)
+        offset, limit = base['offset'], data.get('limit', 72)
+        with closing(self._open()) as db:
+            db.execute('BEGIN')
+            count = db.execute(f'SELECT count(*) FROM imports WHERE {where}', params).fetchone()[0]
+            if not count:
+                return base | {'phone_total': 0}
+
+            def phone(start, amount):
+                sql = f'SELECT item,{CAPTURE} FROM imports WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?'
+                return [self._card(r) for r in db.execute(sql, [*params, amount, start])]
+
+            def desktop(start, amount):
+                if start >= base['total']:
+                    return []
+                if start == offset and amount <= limit:
+                    return base['items'][:amount]
+                return library.page(dict(data, offset=start, limit=amount))['items']
+
+            def earlier(a, b):
+                if sort == 'added':
+                    return a['id'] > b['id']
+                if sort == 'name':
+                    return (a['filename'].translate(ASCII_FOLD), a['id']) < (b['filename'].translate(ASCII_FOLD), b['id'])
+                x, y = (a.get('captured_at') or '', a['id']), (b.get('captured_at') or '', b['id'])
+                return x < y if sort == 'oldest' else x > y
+
+            total = base['total'] + count
+            result = dict(total=total, files=base['files']+count, offset=offset, more=offset+limit < total,
+                          phone_total=count, items=[])
+            if offset >= total:
+                return result
+            # Binary partition: count the phone items before this page. Never
+            # load the preceding photos into memory, even at a deep offset.
+            low, high = max(0, offset-base['total']), min(count, offset)
+            while low < high:
+                middle = (low+high)//2
+                if earlier(phone(middle, 1)[0], desktop(offset-middle-1, 1)[0]):
+                    low = middle + 1
+                else:
+                    high = middle
+            left = phone(low, limit)
+            right = desktop(offset-low, limit)
+            i = j = 0
+            while len(result['items']) < limit and (i < len(left) or j < len(right)):
+                if j == len(right) or (i < len(left) and earlier(left[i], right[j])):
+                    result['items'].append(left[i])
+                    i += 1
+                else:
+                    result['items'].append(right[j])
+                    j += 1
+            return result
 
     def get(self, kind, asset_id, version):
         index, motion = divmod(asset_id - BASE, 2)
@@ -381,6 +506,8 @@ class PhoneInbox:
             raise FileNotFoundError
         item = json.loads(row['item'])
         if kind == 'details' and not motion:
+            if not item.get('captured_at'):
+                item['captured_at'] = json.loads(row['spec']).get('captured_at') or None
             return {k: v for k, v in item.items() if v is not None} | {'faces': []}
         if kind in ('thumb', 'preview') and not motion:
             if not (folder / (kind + '.jpg')).is_file():
