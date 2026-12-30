@@ -27,6 +27,14 @@ def photo(fmt='JPEG'):
     return buffer.getvalue()
 
 
+def multi_picture_jpeg():
+    buffer = BytesIO()
+    main = Image.new('RGB', (160, 110), '#617bc0')
+    auxiliary = Image.new('RGB', (40, 28), '#14203e')
+    main.save(buffer, 'MPO', save_all=True, append_images=[auxiliary])
+    return buffer.getvalue()
+
+
 def resource(data, name='В парке.JPG', role='main'):
     return dict(filename=name, size=len(data), sha256=sha256(data).hexdigest(), role=role)
 
@@ -169,6 +177,91 @@ def test_bad_chunk_recovery_publish_and_replay(inbox):
         inbox.get('video', aid, 1)
     with pytest.raises(phone.TransferError):
         inbox.chunk(uid, 'main', 0, b'x')
+
+
+@pytest.mark.parametrize('name', ['Camera.JPG', 'Camera.jpeg'])
+def test_retry_multiframe_jpeg_without_resending_or_flattening(inbox, name):
+    data = multi_picture_jpeg()
+    spec = dict(files=[resource(data, name)])
+    uid = inbox.begin(spec)['upload_id']
+    inbox.chunk(uid, 'main', 0, data)
+    # A previous server may have received all bytes but rejected the format.
+    restarted = phone.PhoneInbox(inbox.root)
+    receipt = restarted.begin(spec)
+    assert not receipt['complete'] and receipt['offsets'] == {'main': len(data)}
+    aid = restarted.finish(uid)['id']
+    assert restarted.begin(spec)['complete'] and restarted.finish(uid)['id'] == aid
+    assert restarted.page(0, 10)['total'] == 1
+    path, exported = restarted.get('original', aid, 1)
+    assert exported == name and path.read_bytes() == data
+    with Image.open(path) as original:
+        assert original.format == 'MPO' and original.n_frames == 2
+        original.seek(1)
+        original.load()
+    assert restarted.render_next()
+    with Image.open(restarted.get('thumb', aid, 1)) as thumb:
+        assert thumb.size == (160, 110)
+    assert path.read_bytes() == data
+
+
+@pytest.mark.parametrize('renamed', [False, True])
+def test_wrong_jpg_suffix_recovery_on_either_side_of_rename(inbox, renamed):
+    data = photo('PNG')
+    spec = dict(files=[resource(data, 'Shot.02.JPG')])
+    uid = inbox.begin(spec)['upload_id']
+    inbox.chunk(uid, 'main', 0, data)
+    with sqlite3.connect(inbox.database) as db:
+        db.row_factory = sqlite3.Row
+        item = inbox._verify(inbox._lookup(db, uid))
+    db.close()
+    folder = inbox._folder(uid, True)
+    if renamed:
+        (folder / 'main.jpg').rename(folder / 'main.png')
+    restarted = phone.PhoneInbox(inbox.root)
+    assert restarted.begin(spec)['complete']
+    aid = item['id']
+    assert restarted.finish(uid)['id'] == aid
+    path, exported = restarted.get('original', aid, 1)
+    assert exported == 'Shot.02.png' and path.name == 'main.png'
+    assert not (folder / 'main.jpg').exists() and path.read_bytes() == data
+    assert restarted.page(0, 10)['items'][0]['extension'] == '.png'
+    assert restarted.get('details', aid, 1)['filename'] == exported
+    assert restarted.get('preview', aid, 1).is_file()
+    assert restarted.begin(dict(files=[resource(data, 'Copy.png')]))['complete']
+    assert restarted.page(0, 10)['total'] == 1
+
+
+def test_recovery_will_not_publish_an_unverified_replacement(inbox):
+    data = photo('PNG')
+    spec = dict(files=[resource(data, 'Shot.JPG')])
+    uid = inbox.begin(spec)['upload_id']
+    inbox.chunk(uid, 'main', 0, data)
+    with sqlite3.connect(inbox.database) as db:
+        db.row_factory = sqlite3.Row
+        inbox._verify(inbox._lookup(db, uid))
+    db.close()
+    folder = inbox._folder(uid, True)
+    old, new = folder / 'main.jpg', folder / 'main.png'
+    new.write_bytes(bytes(len(data)))
+    with pytest.raises(phone.TransferError, match='inconsistent_storage'):
+        inbox.finish(uid)
+    assert old.read_bytes() == data and new.read_bytes() == bytes(len(data))
+    old.rename(folder / 'saved.jpg')
+    with pytest.raises(phone.TransferError, match='inconsistent_storage'):
+        inbox.finish(uid)
+    assert inbox.page(0, 10)['total'] == 0
+
+
+def test_jpg_correction_does_not_accept_broken_files_or_bypass_digest(inbox):
+    png = photo('PNG')
+    truncated = png[:len(png)//2]
+    with pytest.raises(phone.TransferError, match='unreadable_media'):
+        publish(inbox, truncated, 'Broken.JPG')
+    uid = inbox.begin(dict(files=[resource(png, 'Still.JPG')]))['upload_id']
+    inbox.chunk(uid, 'main', 0, png[:-1] + bytes([png[-1] ^ 1]))
+    with pytest.raises(phone.TransferError, match='checksum'):
+        inbox.finish(uid)
+    assert inbox.page(0, 10)['total'] == 0
 
 
 def test_failure_codes_do_not_expose_names_or_media(inbox):
@@ -350,6 +443,24 @@ def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
                 assert (await get(f'/media/live/{aid+1}/1')).status == 200
                 assert (await get(f'/media/hover/{aid+1}/1')).status == 200
                 assert (await get(f'/media/live/{aid}/1')).status == 404
+                # The unchanged iPhone client sends a generic JPG name. Both
+                # the download and the archive audit must resolve the same bytes.
+                for data, name in [(multi_picture_jpeg(), 'Shot.JPG'), (photo('PNG'), 'Shot.png')]:
+                    upload = dict(files=[resource(data, 'Shot.JPG'), resource(movie, 'Shot.MOV', 'motion')])
+                    uid = (await (await post('phone/begin',upload)).json())['upload_id']
+                    assert (await put('main', data)).status == 200
+                    assert (await put('motion', movie)).status == 200
+                    answer = await post('phone/finish', dict(upload_id=uid))
+                    assert answer.status == 200
+                    photo_id = (await answer.json())['id']
+                    assert (await (await post('phone/begin', upload)).json())['complete']
+                    assert (await (await post('phone/check', dict(items=[upload]))).json())['results'] == ['inbox']
+                    assert (await (await get(f'/media/details/{photo_id}/1')).json())['filename'] == name
+                    original = await get(f'/media/original/{photo_id}/1')
+                    assert original.headers['Content-Disposition'].endswith(name)
+                    assert await original.read() == data
+                    assert await (await get(f'/media/original/{photo_id+1}/1')).read() == movie
+                    assert (await get(f'/media/thumb/{photo_id}/1')).status == 200
                 assert (await post('logout',{})).status == 200
                 assert (await get(f'/media/original/{aid}/1')).status == 401
         finally:

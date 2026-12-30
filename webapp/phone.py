@@ -26,6 +26,11 @@ RESERVE = 20 * 1024**3
 MOVIES = {'.mov', '.mp4', '.m4v'}
 PHOTOS = {'.heif', '.heic', '.jpeg', '.jpg', '.png', '.gif', '.webp', '.dng',
           '.avif', '.tif', '.tiff', '.bmp'}
+JPEG_SUFFIXES = {'.jpg', '.jpeg'}
+# Photos sometimes supplies a generic JPG name for another still image.
+# Only a decoder we already allow can supply the replacement suffix.
+STILL_SUFFIX = {'HEIF': '.heic', 'PNG': '.png', 'GIF': '.gif', 'WEBP': '.webp',
+                'BMP': '.bmp', 'TIFF': '.tif', 'AVIF': '.avif'}
 DIGEST = re.compile('[a-f0-9]{64}')
 CAPTURE = "coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),'')"
 ASCII_FOLD = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
@@ -129,18 +134,31 @@ def inspect_resource(path):
         with Image.open(path, formats=('JPEG', 'PNG', 'GIF', 'WEBP', 'BMP', 'HEIF', 'TIFF', 'AVIF')) as image:
             if image.width * image.height > 100_000_000:
                 raise MediaRejection('invalid_dimensions')
-            if Image.registered_extensions().get(path.suffix) != image.format:
-                raise MediaRejection('format_mismatch')
-            # Pixel decoding (especially HEVC) belongs to the preview job.
-            if image.format in ('JPEG', 'HEIF', 'AVIF'):
+            # The JPEG plugin reports an MPF JPEG with auxiliary frames as
+            # MPO. Keep its original name and all frames, including gain maps.
+            detected = 'JPEG' if image.format == 'MPO' else image.format
+            corrected = None
+            if Image.registered_extensions().get(path.suffix) != detected:
+                if path.suffix not in JPEG_SUFFIXES or detected not in STILL_SUFFIX:
+                    raise MediaRejection('format_mismatch')
+                # Require a decodable primary frame before correcting a name.
+                # Do not let an image become a movie, a RAW or a Live clip.
+                image.load()
+                corrected = STILL_SUFFIX[detected]
+            # Keep full decoding off the normal JPEG/HEIF upload path.
+            if corrected or detected in ('JPEG', 'HEIF', 'AVIF'):
                 try:
                     data = metadata_from_image(image, load_pixels=False)
                 except (ValueError, KeyError, TypeError, OverflowError, SyntaxError):
                     # Camera tags are optional. A broken EXIF field alone must
                     # not prevent a readable, verified image from arriving.
                     image.load()
-                    return dict(width=image.width, height=image.height)
-                image.verify()
+                    data = dict(width=image.width, height=image.height)
+                else:
+                    if not corrected:
+                        image.verify()
+                if corrected:
+                    data['corrected_suffix'] = corrected
                 return data
     # Keep the existing decoder validation for movies, RAW and other formats.
     # This also verifies the duration and decodability of Live Photo motion.
@@ -204,18 +222,42 @@ class PhoneInbox:
         final = self._folder(row['uid'], True)
         if final.is_dir():
             item = json.loads((final / 'item.json').read_text(encoding='utf-8'))
-            self._publish(db, row['uid'], item)
+            self._publish(db, row, item)
             return item
 
-    def _publish(self, db, uid, item):
+    def _publish(self, db, row, item):
         # A committed original and its preview job always survive together.
         # The same code recovers a rename that preceded a process restart.
+        uid = row['uid']
         folder = self._folder(uid, True)
+        spec = json.loads(row['spec'])
+        main = spec['parts']['main']
+        ext = item['extension']
+        if main['ext'] != ext:
+            # item.json is durable before this rename, so recovery can finish
+            # either side of it. Never rename a partial or overwrite a file.
+            if main['ext'] not in JPEG_SUFFIXES or ext not in STILL_SUFFIX.values():
+                raise TransferError(409, 'inconsistent_storage')
+            old, new = folder / ('main' + main['ext']), folder / ('main' + ext)
+            if old.exists():
+                if new.exists():
+                    raise TransferError(409, 'inconsistent_storage')
+                old.rename(new)
+            else:
+                # Recovery after a rename but before the SQLite commit. Only
+                # the previously verified bytes may complete this receipt.
+                if not new.is_file() or new.stat().st_size != main['size']:
+                    raise TransferError(409, 'inconsistent_storage')
+                with safe_file(new, folder, PHOTOS).open('rb') as original:
+                    if hashlib.file_digest(original, 'sha256').hexdigest() != main['sha256']:
+                        raise TransferError(409, 'inconsistent_storage')
+            sync_dir(folder)
+            main.update(original_filename=main['filename'], filename=item['filename'], ext=ext)
         needs_render = not all((folder / name).is_file() for name in ('preview.jpg', 'thumb.jpg'))
         db.execute('BEGIN IMMEDIATE')
         with db:
-            db.execute('UPDATE imports SET item=?,updated=? WHERE uid=?',
-                       (json.dumps(item), int(time.time()), uid))
+            db.execute('UPDATE imports SET item=?,spec=?,updated=? WHERE uid=?',
+                       (json.dumps(item), json.dumps(spec), int(time.time()), uid))
             if needs_render:
                 db.execute('INSERT OR IGNORE INTO preview_jobs(id) SELECT id FROM imports WHERE uid=?', (uid,))
 
@@ -244,6 +286,8 @@ class PhoneInbox:
                 row = self._lookup(db, uid)
             done = self._published(db, row)
             folder = self._folder(uid, bool(done))
+            if done and not row['item']:
+                row = self._lookup(db, uid)  # publication recovery may have corrected the suffix
             if not done:
                 folder.mkdir(parents=True, exist_ok=True)
                 # If validation rejected a mislabeled file, a new begin with
@@ -297,7 +341,7 @@ class PhoneInbox:
             item = self._published(db, row)
             if not item:
                 item = self._verify(row)
-                self._publish(db, uid, item)
+                self._publish(db, row, item)
             return dict(id=item['id'], complete=True)
 
     def _verify(self, row):
@@ -334,8 +378,12 @@ class PhoneInbox:
                 raise
             raise TransferError(422, 'unreadable_media', role=role) from exc
         aid = BASE + 2 * row['id']
-        item = dict(id=aid, version=1, folder='С iPhone', filename=main['filename'],
-                    extension=main['ext'], media_kind='video' if video else 'photo',
+        filename, ext = main['filename'], main['ext']
+        if corrected := meta.get('corrected_suffix'):
+            filename = Path(filename).stem[:250 - len(corrected)] + corrected
+            ext = corrected
+        item = dict(id=aid, version=1, folder='С iPhone', filename=filename,
+                    extension=ext, media_kind='video' if video else 'photo',
                     width=meta['width'], height=meta['height'], size=main['size'],
                     captured_at=meta.get('captured_at') or spec.get('captured_at') or None,
                     duration_ms=meta.get('duration_ms') or 0, camera=meta.get('camera') or '',
