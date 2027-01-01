@@ -11,8 +11,9 @@ function editAccount(create){
   $('accountTitle').textContent=create?'Новый архив':first?'Задайте личный пароль':'Смена пароля';
   $('currentLabel').textContent=create?'Пароль владельца':first?'Временный пароль':'Текущий пароль';
   $('nextLabel').textContent=create?'Пароль нового пользователя':'Новый пароль';
-  $('newPassword').minLength=create?6:12;
-  $('newPassword').placeholder=create?'От 6 символов':'От 12 символов';
+  if(create)$('newPassword').minLength=6;
+  else $('newPassword').removeAttribute('minlength');
+  $('newPassword').placeholder=create?'От 6 символов':'';
   $('accountSubmit').textContent=create?'Создать архив':'Сменить пароль';
   $('accountError').textContent='';
   $('gate').hidden=true;
@@ -29,6 +30,7 @@ $('accountForm').onsubmit=async e=>{
   const data={current_password:$('currentPassword').value,new_password:$('newPassword').value};
   if(create)Object.assign(data,{user:$('newName').value.trim(),folder:$('archiveDir').value.trim()});
   const error=$('accountError');
+  if(!data.new_password.trim()){error.textContent='Пароль не может быть пустым';return}
   if(data.new_password!==$('againPassword').value){error.textContent='Пароли не совпадают';return}
   if(!create&&data.new_password===data.current_password){error.textContent='Новый пароль совпадает с текущим';return}
   $('accountSubmit').disabled=true;
@@ -42,7 +44,7 @@ $('accountForm').onsubmit=async e=>{
       location.reload();
     }
   }catch(err){
-    error.textContent=({'400':'Проверьте имя, папку и длину пароля','403':'Проверьте текущий пароль',
+    error.textContent=({'400':create?'Проверьте имя, папку и длину пароля':'Проверьте новый пароль','403':'Проверьте текущий пароль',
       '409':'Имя или папка уже заняты','429':'Повторите через пять минут'})[err.message]||'Изменения не сохранены';
   }finally{$('accountSubmit').disabled=false}
 };

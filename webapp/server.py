@@ -141,7 +141,9 @@ class Sessions:
             raise web.HTTPForbidden()
         data = await body(request)
         password = data.get('new_password')
-        if not isinstance(password, str) or not (6 if create else 12) <= len(password) <= 512 or not password.strip():
+        if not isinstance(password, str) or not password.strip() or len(password) > 512:
+            raise web.HTTPBadRequest()
+        if create and len(password) < 6:
             raise web.HTTPBadRequest()
         if not create and password == data.get('current_password'):
             raise web.HTTPBadRequest()

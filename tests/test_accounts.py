@@ -260,6 +260,31 @@ def test_accounts_password_change_privileges_and_persistence(archives):
     asyncio.run(check())
 
 
+def test_short_personal_password_survives_restart_and_can_be_changed_again(archives):
+    _, _, _, pw = archives
+    initial = secrets.token_hex(3)
+    personal = secrets.choice('яфёж')
+    replacement = secrets.token_hex(2)
+    async def check():
+        async with running(archives) as (owner, member, _):
+            await owner.login('owner', pw)
+            await owner.add(pw, 'Member', 'Member', initial)
+            assert (await member.login('Member', initial))['needs_change']
+            for value in ('', ' \t ', initial, 'a'*513, None):
+                await member.change(initial, value, 400)
+            await member.call('/api/navigation', status=403)
+            assert not (await member.change(initial, personal))['needs_change']
+            await member.call('/api/navigation')
+        async with running(archives) as (_, member, phone):
+            await member.login('Member', initial, 401)
+            assert not (await member.login('Member', personal))['needs_change']
+            await member.call('/api/navigation')
+            assert not (await member.change(personal, replacement))['needs_change']
+            assert not (await phone.login('Member', replacement))['needs_change']
+            await phone.call('/api/navigation')
+    asyncio.run(check())
+
+
 def test_invalid_or_swapped_directories_never_become_another_library(archives):
     cfg, _, account, _ = archives
     db = Accounts(cfg,account)
