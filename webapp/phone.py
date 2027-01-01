@@ -176,8 +176,9 @@ def inspect_resource(path):
 
 
 class PhoneInbox:
-    def __init__(self, root, *, check_root=None):
+    def __init__(self, root, *, archive_id=None, check_root=None):
         self.root = Path(root)
+        self.archive_id = archive_id
         self.check_root = check_root
         self.database = self.root / 'imports.sqlite3'
         self.writer = Lock()
@@ -186,15 +187,46 @@ class PhoneInbox:
         self.initialized = False
         self.video_locks = [Lock() for _ in range(8)]
 
-    def _open(self):
-        if self.check_root:
-            if self.check_root() != self.root or self.database.is_symlink():
+    def create_private(self):
+        """Only for a brand new directory, before committing its account."""
+        if not self.archive_id:
+            raise ValueError('missing archive identifier')
+        self.database.touch(mode=0o600, exist_ok=False)
+        with closing(sqlite3.connect(self.database)) as db, db:
+            db.execute('CREATE TABLE archive_identity(archive_id TEXT PRIMARY KEY NOT NULL)')
+            db.execute('INSERT INTO archive_identity VALUES (?)', (self.archive_id,))
+        self._open().close()
+
+    def _connect(self):
+        if self.check_root and self.check_root() != self.root:
+            raise FileNotFoundError
+        private = self.archive_id is not None
+        if self.database.is_symlink() or ((private or self.database.exists()) and
+                                           self.database.stat().st_nlink != 1):
+            raise FileNotFoundError
+        # A missing personal DB must never be recreated or adopted on access.
+        mode = 'rw' if private else 'rwc'
+        db = sqlite3.connect(self.database.absolute().as_uri() + '?mode=' + mode,
+                             uri=True, isolation_level=None)
+        try:
+            # Check this connection before any writes, even for an already warm inbox.
+            # The original owner's existing database has no private archive marker.
+            tagged = db.execute("SELECT 1 FROM sqlite_master WHERE name='archive_identity'").fetchone()
+            if bool(tagged) != private or (private and db.execute(
+                    'SELECT archive_id FROM archive_identity LIMIT 2').fetchall() != [(self.archive_id,)]):
                 raise FileNotFoundError
+        except Exception:
+            db.close()
+            raise
+        return db
+
+    def _open(self):
         if not self.initialized:
             with self.init_lock:
                 if not self.initialized:
-                    self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
-                    with closing(sqlite3.connect(self.database)) as db:
+                    if self.archive_id is None:
+                        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    with closing(self._connect()) as db:
                         db.executescript('''
                             PRAGMA journal_mode=WAL;
                             CREATE TABLE IF NOT EXISTS imports(
@@ -213,7 +245,7 @@ class PhoneInbox:
                                 id) WHERE item IS NOT NULL;
                         ''')
                     self.initialized = True
-        db = sqlite3.connect(self.database, isolation_level=None)
+        db = self._connect()
         db.row_factory = sqlite3.Row
         return db
 

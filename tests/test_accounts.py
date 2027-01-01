@@ -1,10 +1,11 @@
 """Synthetic archives only. Exercise the real LAN protocol over private loopback TLS."""
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, closing
 from hashlib import sha256
 from io import BytesIO
 import json
 import secrets
+import sqlite3
 import ssl
 
 from aiohttp import ClientSession, CookieJar, web
@@ -159,6 +160,70 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
                         for name in ('Second','Third')]
             assert one.read_bytes() == two.read_bytes() == photo and not one.samefile(two)
             assert not (cfg.data_dir/'phone-inbox'/'originals'/uid[:2]/uid).exists()
+    asyncio.run(check())
+    # Distinct physical files even when item IDs and the uploaded content coincide.
+    roots = [cfg.data_dir/'phone-inbox', cfg.data_dir/'archives'/'Second', cfg.data_dir/'archives'/'Third']
+    files = [root/'imports.sqlite3' for root in roots]
+    assert len({(f.stat().st_dev, f.stat().st_ino) for f in files}) == 3
+    for path, spec in zip(files, (a, b, b)):
+        with closing(sqlite3.connect(path.as_uri()+'?mode=ro', uri=True)) as db:
+            assert db.execute("SELECT json_extract(spec,'$.parts.main.sha256') FROM imports").fetchall() == [
+                (spec['files'][0]['sha256'],)]
+    with closing(sqlite3.connect(cfg.data_dir/'web-accounts'/'users.sqlite3')) as db:
+        assert db.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == [('users',)]
+
+
+def test_new_databases_bound_before_first_login_and_never_adopted(archives):
+    cfg, _, account, _ = archives
+    accounts = Accounts(cfg, account)
+    accounts.add('One', 'First', 'unused', True)
+    accounts.add('Two', 'Second', 'unused', True)
+    one, two = (accounts.users[key] for key in ('one', 'two'))
+    first, second = (phone.PhoneInbox(accounts.folder(u), archive_id=u.archive_id) for u in (one, two))
+    for inbox in (first, second):
+        assert inbox.database.is_file()
+        with closing(sqlite3.connect(inbox.database.as_uri()+'?mode=ro', uri=True)) as db:
+            assert db.execute('SELECT archive_id FROM archive_identity').fetchall() == [(inbox.archive_id,)]
+            assert not db.execute('SELECT * FROM imports').fetchall()
+    assert first.page(0, 10)['total'] == 0
+    backup = first.database.rename(first.root/'original.sqlite3')
+    with pytest.raises(FileNotFoundError):
+        first.page(0, 10)
+    assert not first.database.exists()
+    second.database.rename(first.database)
+    for inbox in (first, phone.PhoneInbox(first.root, archive_id=one.archive_id),
+                  phone.PhoneInbox(first.root)):
+        with pytest.raises(FileNotFoundError):
+            inbox.page(0, 10)
+    first.database.rename(second.database)
+    first.database.hardlink_to(backup)
+    with pytest.raises(FileNotFoundError):
+        first.page(0, 10)
+    first.database.unlink()
+    backup.rename(first.database)
+    assert first.page(0, 10)['total'] == second.page(0, 10)['total'] == 0
+
+
+def test_api_refuses_swapped_databases_without_changing_either(archives):
+    cfg, _, _, pw = archives
+    secret = secrets.token_urlsafe(16)
+    paths = [cfg.data_dir/'archives'/name/'imports.sqlite3' for name in ('First','Second')]
+    async def check():
+        async with running(archives) as (owner, _, _):
+            await owner.login('owner', pw)
+            for name in ('First', 'Second'):
+                await owner.add(pw, name, name, secret)
+        first, second = paths
+        temp = first.rename(first.parent/'saved.sqlite3')
+        second.rename(first)
+        temp.rename(second)
+        before = [p.read_bytes() for p in paths]
+        async with running(archives) as (_, member, other):
+            for name, client in [('First', member), ('Second', other)]:
+                await client.login(name, secret)
+                await client.call('/api/page', {}, 404)
+                await client.call('/api/phone/begin', fixture('red')[1], 404)
+        assert [p.read_bytes() for p in paths] == before
     asyncio.run(check())
 
 

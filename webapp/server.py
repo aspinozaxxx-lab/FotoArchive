@@ -230,7 +230,8 @@ def create_app(account,cfg):
             if user.owner:
                 box = phone.PhoneInbox(cfg.data_dir / 'phone-inbox')
             else:
-                box = phone.PhoneInbox(accounts.folder(user), check_root=partial(accounts.folder, user))
+                box = phone.PhoneInbox(accounts.folder(user), archive_id=user.archive_id,
+                                       check_root=partial(accounts.folder, user))
             stores[user.archive_id] = (box, Reconciler(cfg if user.owner else None, box))
         return stores[user.archive_id]
 

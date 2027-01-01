@@ -8,6 +8,8 @@ import secrets
 import sqlite3
 import unicodedata
 
+from .phone import PhoneInbox
+
 
 @dataclass(frozen=True)
 class Account:
@@ -103,6 +105,7 @@ class Accounts:
                 marker.write(archive_id)
                 marker.flush()
                 os.fsync(marker.fileno())
+            PhoneInbox(path, archive_id=archive_id).create_private()
         self.reload()
 
     def change(self, account, new_hash):
