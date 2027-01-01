@@ -3,13 +3,14 @@ from collections import Counter
 from contextlib import closing
 import io
 import json
+import os
 import socket
 import sqlite3
 import time
 import zlib
 
 from fotoarchive.config import VIDEO_SEGMENT_MS, VIDEO_VERSION
-from fotoarchive.remote_protocol import pack
+from fotoarchive.remote_protocol import digest, pack
 from fotoarchive.remote_store import VERSIONS
 from . import imports, phone
 from .library import Library, Files
@@ -66,12 +67,17 @@ class Gateway:
         self.socket.close()
 
 
-def material(cfg, box, job):
-    """No paths, names, credentials or EXIF in the outbound media."""
-    stage, aid, version, _, offset = job
+def original(cfg,box,job):
+    _,aid,version,_,_ = job
     source = box if aid>=phone.BASE else Files(cfg)
     raw = source.get('original', aid, version)
     path = raw[0] if source is box else raw
+    return source,path,path.stat()
+
+
+def material(cfg, source, path, job):
+    """No paths, names, credentials or EXIF in the outbound media."""
+    stage, aid, version, _, offset = job
     point, more = '', None
     if stage=='video':
         from fotoarchive.video_content import decode_segment
@@ -102,12 +108,57 @@ def material(cfg, box, job):
         else:
             from fotoarchive.media import open_rgb
             with open_rgb(path) as image:
-                side = 2048 if stage=='faces' else 1024
-                image.thumbnail((side,side))
+                # All still-image models consume exactly the same bytes. Each
+                # model scales to its own input size on the GPU host.
+                image.thumbnail((2048,2048))
                 image.info.clear()
                 image.save(output,format='JPEG',quality=94)
         payload = output.getvalue()
     return pack(payload),point,more
+
+
+def dispatch(cfg, user, box, job, client, stopping):
+    stage, aid, version, model, offset = job
+    source,path,before = original(cfg,box,job)
+    variant = 'segment-v1' if stage=='video' else 'still-2048-v1'
+    key = (aid,version,variant,offset,before.st_size,before.st_mtime_ns)
+    stored = None
+    if stage!='location':
+        with closing(box._open()) as db:
+            stored = db.execute("""SELECT blob,more_ms FROM gpu_inputs
+                WHERE asset=? AND version=? AND variant=? AND offset_ms=? AND size=? AND mtime_ns=?""",key).fetchone()
+    data,location,cached = b'', '',False
+    if stored:
+        blob,more = stored
+        cached = client.request('cache',blob=blob)['state']=='hit'
+    if not stored or not cached:
+        # A local digest survives reconnection, but only the GPU knows what it
+        # evicted. Identical images with different asset ids also share a blob.
+        try:
+            data,location,more = material(cfg,source,path,job)
+        except Exception:
+            save(box,job,None,failed=True)
+            return None
+        after = path.stat()
+        if (after.st_size,after.st_mtime_ns)!=key[-2:] or not os.path.samestat(before,after):
+            raise FileNotFoundError
+        blob = digest(data)
+        if stage!='location':
+            with closing(box._open()) as db:
+                db.execute('INSERT OR REPLACE INTO gpu_inputs VALUES(?,?,?,?,?,?,?,?)',(*key,blob,more))
+        if not stored or stored[0]!=blob:
+            if client.request('cache',blob=blob)['state']=='hit':
+                data = b''
+    with closing(box._open()) as db:
+        if stopping() or not enabled(db,stage):
+            return None
+    reply = client.request('start',data,stage=stage,size=len(data),location=location,
+                           scope=user.archive_id,version=model,blob=blob)
+    if reply['state']!='submitted':
+        # In particular, an eviction between HEAD and submit is retried
+        # against a fresh cache lookup without acknowledging the job.
+        raise ConnectionError
+    return (more,len(data))
 
 
 def save(box, job, value, more=None, failed=False):
@@ -159,7 +210,7 @@ class Controller:
             try:
                 with closing(Gateway(self.socket)) as client:
                     info = client.request('status')
-                    self.gpu = {k:info[k] for k in ('state','used','total','util','rate')}
+                    self.gpu = {k:info[k] for k in ('state','used','total','util','rate','cache_bytes','cache_limit') if k in info}
             except Exception:
                 self.gpu = dict(state='offline')
             self.checked = time.monotonic()
@@ -295,17 +346,13 @@ class Controller:
                 self.connection = Gateway(self.socket)
             client = self.connection
             try:
-                data,location,more = material(self.cfg,box,job)
-            except Exception:
+                submitted = dispatch(self.cfg,user,box,job,client,lambda:self.stopping)
+            except FileNotFoundError:
                 save(box,job,None,failed=True)
                 return
-            with closing(box._open()) as db:
-                if self.stopping or not enabled(db,stage):
-                    return
-            reply = client.request('start',data,stage=stage,size=len(data),location=location,
-                                   scope=user.archive_id,version=job[3])
-            if reply['state']!='submitted':
-                raise ConnectionError
+            if submitted is None:
+                return
+            more,_ = submitted
             deadline = time.monotonic()+1800
             while not self.stopping and time.monotonic()<deadline:
                 time.sleep(1)

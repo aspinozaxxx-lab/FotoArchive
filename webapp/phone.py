@@ -263,6 +263,11 @@ class PhoneInbox:
                                 state TEXT NOT NULL DEFAULT 'pending', value BLOB,
                                 PRIMARY KEY(stage,asset,version,model,offset_ms));
                             CREATE INDEX IF NOT EXISTS analysis_status ON analysis(stage,state,asset);
+                            CREATE TABLE IF NOT EXISTS gpu_inputs(
+                                asset INTEGER NOT NULL, version INTEGER NOT NULL,
+                                variant TEXT NOT NULL, offset_ms INTEGER NOT NULL,
+                                size INTEGER NOT NULL, mtime_ns INTEGER NOT NULL, blob TEXT NOT NULL,
+                                more_ms INTEGER, PRIMARY KEY(asset,version,variant,offset_ms));
                             CREATE TABLE IF NOT EXISTS disk_files(
                                 path TEXT PRIMARY KEY, size INTEGER NOT NULL,
                                 mtime INTEGER NOT NULL, uid TEXT, error INTEGER NOT NULL);

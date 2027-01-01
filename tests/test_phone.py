@@ -482,6 +482,8 @@ def test_gpu_queue_scoped_resume_and_local_results(inbox,catalog,monkeypatch):
         def __init__(self,path):
             pass
         def request(self,op,data=b'',**kw):
+            if op=='cache':
+                return {'state':'miss'}
             if op=='start':
                 assert kw['stage']=='caption' and kw['scope']=='sample'
                 assert 'exif' not in Image.open(BytesIO(unpack(data))).info
@@ -507,6 +509,40 @@ def test_gpu_queue_scoped_resume_and_local_results(inbox,catalog,monkeypatch):
     assert processing.describe(inbox,aid,1,{})['description']=='Тест'
     assert not processing.describe(inbox,aid,2,{})
     controller.disconnect()
+
+
+def test_gpu_cache_shared_between_models_reconnect_and_eviction(inbox,catalog,monkeypatch):
+    from webapp import processing
+    from types import SimpleNamespace
+    _,aid = publish(inbox,photo())
+    cache, sent = set(), []
+    user = SimpleNamespace(archive_id='test')
+    class Connection:
+        def request(self,op,data=b'',**kw):
+            if op=='cache':
+                return {'state':'hit' if kw['blob'] in cache else 'miss'}
+            assert op=='start'
+            if kw['blob'] not in cache:
+                assert data and sha256(data).hexdigest()==kw['blob']
+                cache.add(kw['blob'])
+            else:
+                assert not data
+            sent.append(len(data))
+            return {'state':'submitted'}
+    def run(stage):
+        box = phone.PhoneInbox(inbox.root)
+        processing.change(box,stage,True)
+        job = (stage,aid,1,processing.MODELS[stage],0)
+        return processing.dispatch(catalog.cfg,user,box,job,Connection(),lambda:False)
+    run('embedding')
+    with monkeypatch.context() as patch:
+        patch.setattr(processing,'material',lambda *args:pytest.fail('second decode'))
+        run('caption')
+        run('faces')
+    assert sent[0]>0 and sent[1:]==[0,0]
+    cache.clear()
+    run('caption')
+    assert sent[3]==sent[0]
 
 
 def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
