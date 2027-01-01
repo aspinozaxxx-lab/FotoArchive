@@ -115,8 +115,9 @@ class Reconciler:
                     continue
                 folder = self.inbox._folder(phone.digest(uid), True)
                 try:
-                    if all(verified(folder/((key if role=='main' else role)+p['ext']),
-                                    self.inbox.root/'originals', wanted[role]) for role,p in candidates.items()):
+                    if all(verified(self.inbox.resource(folder,key if role=='main' else role,p),
+                                    self.inbox.media or self.inbox.originals, wanted[role])
+                           for role,p in candidates.items()):
                         return 'inbox'
                 except (OSError, RuntimeError):
                     pass

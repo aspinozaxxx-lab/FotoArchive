@@ -117,6 +117,11 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
             assert me['user'] == 'Второй' and not me['owner']
             await other.login('Третий', third)
             await member.add(second, 'Someone', 'New', second, 403)
+            await member.call('/api/admin',status=404)
+            await member.call('/api/admin',dict(archive='owner',stage='all',enabled=False),404)
+            await owner.call('/api/admin',dict(archive='Второй',stage='preview',enabled='true'),400)
+            await owner.call('/api/admin',dict(archive='Второй',stage='unknown',enabled=True),400)
+            await owner.call('/api/admin',dict(archive='Второй',stage='preview',enabled=False))
             await member.call('/api/page', {}, 401, primary['session'])
             for path in ('/media/details/1/1','/portrait/p','/face-frame/p','/download/'+'f'*32+'/original.zip'):
                 await member.call(path, status=404)
@@ -129,6 +134,7 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
             assert (await member.call('/api/phone/check', {'items':[a]}))['results'] == ['missing']
             uid = (await member.call('/api/phone/begin', b))['upload_id']
             await member.call(f'/api/phone/chunk/{uid}/main?offset=0', photo[:33])
+            assert (await member.call('/api/status'))['original_bytes']==0
             await owner.call(f'/api/phone/chunk/{uid}/main?offset=33', photo[33:], 404)
             await other.call('/api/phone/finish', {'upload_id':uid}, 404)
             assert not (await other.call('/api/phone/begin', b))['offsets']['main']
@@ -142,6 +148,23 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
             path = f'/media/original/{bid}/1'
             assert await owner.call(path) == own
             assert await member.call(path) == photo
+            info = await member.call('/api/status')
+            assert (info['photos'],info['videos'],info['original_bytes'],info['original_files'])==(1,0,len(photo),1)
+            report = await owner.call('/api/admin')
+            sections = {a['name']:a for a in report['archives']}
+            assert sections['owner']['original_bytes']==len(own)
+            assert sections['Второй']['original_bytes']==len(photo)
+            assert sections['Третий']['original_bytes']==0
+            tasks = {s['id']:s for s in sections['Второй']['stages']}
+            assert not any(t['enabled'] for t in tasks.values())
+            assert tasks['preview']['pending']==tasks['embedding']['pending']==1
+            assert tasks['video']['pending']==0 and 'filename' not in str(report)
+            await member.call(f'/media/thumb/{bid}/1',status=503)
+            await owner.call('/api/admin',dict(archive='Второй',stage='all',enabled=False))
+            await owner.call('/api/admin',dict(archive='Второй',stage='preview',enabled=True))
+            await member.call(f'/media/thumb/{bid}/1',status=503)
+            await owner.call('/api/admin',dict(archive='Второй',stage='all',enabled=True))
+            assert await member.call(f'/media/thumb/{bid}/1')
             await other.call(path, status=404)
             assert (await member.call('/api/phone'))['total'] == 0
             assert (await member.call('/api/phone/check',{'items':[a,b]}))['results']==['missing','inbox']

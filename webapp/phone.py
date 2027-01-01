@@ -17,6 +17,7 @@ import sqlite3
 import tempfile
 from threading import Lock
 import time
+from fotoarchive.config import VIDEO_FORMATS
 
 from .library import CARD, SORTS, detail_coordinates, filters, number, project, safe_file, string
 
@@ -178,11 +179,23 @@ def inspect_resource(path):
 class PhoneInbox:
     def __init__(self, root, *, archive_id=None, check_root=None):
         self.root = Path(root)
+        # A vault is explicitly provisioned. Old installations retain their
+        # layout and are never scanned just because a directory is named Media.
+        storage = self.root.resolve()
+        self.media = storage/'Media' if (storage.parent/'.fotoarchive-vault').is_file() else None
+        if self.media:
+            self.root = storage
+        self.originals = self.media/'FotoArchive-Uploads' if self.media else self.root/'originals'
+        self.scanning = False
+        self.scan_pending = 0
+        self.scan_recent = []
         self.archive_id = archive_id
         self.check_root = check_root
         self.database = self.root / 'imports.sqlite3'
         self.writer = Lock()
         self.render_lock = Lock()
+        self.rendering = False
+        self.recent_previews = []
         self.init_lock = Lock()
         self.initialized = False
         self.video_locks = [Lock() for _ in range(8)]
@@ -191,6 +204,8 @@ class PhoneInbox:
         """Only for a brand new directory, before committing its account."""
         if not self.archive_id:
             raise ValueError('missing archive identifier')
+        if self.media:
+            self.media.mkdir(mode=0o700)
         self.database.touch(mode=0o600, exist_ok=False)
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute('CREATE TABLE archive_identity(archive_id TEXT PRIMARY KEY NOT NULL)')
@@ -240,6 +255,17 @@ class PhoneInbox:
                                 id INTEGER PRIMARY KEY, due INTEGER NOT NULL DEFAULT 0,
                                 failures INTEGER NOT NULL DEFAULT 0);
                             CREATE INDEX IF NOT EXISTS preview_due ON preview_jobs(due,id);
+                            CREATE TABLE IF NOT EXISTS processing_flags(
+                                stage TEXT PRIMARY KEY, enabled INTEGER NOT NULL);
+                            CREATE TABLE IF NOT EXISTS analysis(
+                                stage TEXT NOT NULL, asset INTEGER NOT NULL, version INTEGER NOT NULL,
+                                model TEXT NOT NULL, offset_ms INTEGER NOT NULL DEFAULT 0,
+                                state TEXT NOT NULL DEFAULT 'pending', value BLOB,
+                                PRIMARY KEY(stage,asset,version,model,offset_ms));
+                            CREATE INDEX IF NOT EXISTS analysis_status ON analysis(stage,state,asset);
+                            CREATE TABLE IF NOT EXISTS disk_files(
+                                path TEXT PRIMARY KEY, size INTEGER NOT NULL,
+                                mtime INTEGER NOT NULL, uid TEXT, error INTEGER NOT NULL);
                             CREATE INDEX IF NOT EXISTS phone_taken ON imports(
                                 coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),''),
                                 id) WHERE item IS NOT NULL;
@@ -250,10 +276,21 @@ class PhoneInbox:
         return db
 
     def _folder(self, uid, ready):
-        folder = self.root / ('originals' if ready else 'partial') / uid[:2] / uid
-        if self.check_root and folder.resolve() != folder:
+        folder = (self.originals if ready else self.root/'partial') / uid[:2] / uid
+        if (self.check_root or self.media) and folder.resolve() != folder:
             raise FileNotFoundError
         return folder
+
+    def resource(self, folder, role, part):
+        if 'local' not in part:
+            return safe_file(folder/(role+part['ext']),folder,PHOTOS|MOVIES)
+        if not self.media:
+            raise FileNotFoundError
+        from .disk import local_file
+        path, st = local_file(self,part['local'])
+        if (st.st_size,st.st_mtime_ns)!=(part['size'],part['mtime']):
+            raise FileNotFoundError
+        return path
 
     @staticmethod
     def _lookup(db, uid):
@@ -448,11 +485,18 @@ class PhoneInbox:
         sync_dir(final.parent)
         return item
 
+    @staticmethod
+    def previews_enabled(db):
+        return not db.execute("""SELECT 1 FROM processing_flags
+            WHERE stage IN ('all','preview') AND enabled=0 LIMIT 1""").fetchone()
+
     def render_next(self):
         """One persistent job at a time, including unfinished work after restart."""
         if not self.database.is_file():
             return False
         with closing(self._open()) as db:
+            if not self.previews_enabled(db):
+                return False
             row = db.execute('''SELECT imports.* FROM preview_jobs JOIN imports USING(id)
                                 WHERE due<=? ORDER BY due,id LIMIT 1''', (int(time.time()),)).fetchone()
         if row is None:
@@ -470,12 +514,15 @@ class PhoneInbox:
         folder = self._folder(row['uid'], True)
         with self.render_lock, closing(self._open()) as db:
             job = db.execute('SELECT due FROM preview_jobs WHERE id=?', (row['id'],)).fetchone()
-            if job and job['due'] > time.time():
+            if not self.previews_enabled(db) or (job and job['due'] > time.time()):
                 raise TransferError(503, 'preview_pending')
             try:
+                self.rendering = True
                 if not all((folder / name).is_file() for name in ('preview.jpg', 'thumb.jpg')):
                     main = json.loads(row['spec'])['parts']['main']
-                    path = safe_file(folder / ('main' + main['ext']), folder, PHOTOS | MOVIES)
+                    path = self.resource(folder,'main',main)
+                    if 'local' in main:
+                        folder.mkdir(mode=0o700,parents=True,exist_ok=True)
                     check_space(folder, 16 * 1024**2)
                     with open_rgb(path) as poster:
                         for name, side in [('preview.jpg', 2560), ('thumb.jpg', 448)]:
@@ -488,7 +535,11 @@ class PhoneInbox:
                               due=?+min(3600,30 << min(failures+1,7))''',
                            (row['id'], int(time.time())+30, int(time.time())))
                 raise TransferError(503, 'preview_pending') from exc
+            finally:
+                self.rendering = False
             db.execute('DELETE FROM preview_jobs WHERE id=?', (row['id'],))
+            now = time.monotonic()
+            self.recent_previews = [t for t in self.recent_previews if t>now-60]+[now]
 
     def page(self, offset, limit):
         number(offset, 0, 10000000)
@@ -625,7 +676,7 @@ class PhoneInbox:
                 try:
                     from fotoarchive import media  # register the HEIF opener after a restart
                     from fotoarchive.location import extract_location
-                    path = safe_file(folder / ('main' + part['ext']), folder, PHOTOS)
+                    path = self.resource(folder,'main',part)
                     if path.stat().st_size == part['size']:
                         item.update(detail_coordinates(extract_location(path)))
                 except Exception:
@@ -636,13 +687,13 @@ class PhoneInbox:
             if not (folder / (kind + '.jpg')).is_file():
                 self._render(row)
             return safe_file(folder / (kind + '.jpg'), folder, {'.jpg'})
-        path = safe_file(folder / (role + part['ext']), folder, MOVIES | PHOTOS)
+        path = self.resource(folder,role,part)
         st = path.stat()
         if st.st_size != part['size']:
             raise FileNotFoundError
         if kind == 'original':
             return path, part['filename']
-        if kind == 'video' and part['ext'] in MOVIES:
+        if kind == 'video' and part['ext'] in VIDEO_FORMATS:
             return path
         if motion and kind in ('live', 'hover'):
             from .live_preview import preview

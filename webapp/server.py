@@ -26,6 +26,9 @@ from .library import Library, Files, save_selection, string
 from . import download, people, phone, mobile, imports as incoming
 from .accounts import Accounts, username
 from .maps import Maps
+from .movies import Movies
+from . import processing
+from .disk import Scanner
 from .reconcile import Reconciler
 
 PORT = 8743
@@ -219,6 +222,7 @@ def create_app(account,cfg, *, edge=None):
     ranked = Library(cfg)
     tree = Library(cfg)
     files = Files(cfg)
+    movies = Movies(cfg)
     maps = Maps(cfg)
     cartography = ThreadPoolExecutor(5,thread_name_prefix='map')
     exports = ThreadPoolExecutor(1,thread_name_prefix='zip')
@@ -248,6 +252,13 @@ def create_app(account,cfg, *, edge=None):
     checking = asyncio.Semaphore(2)
     imports = ThreadPoolExecutor(1,thread_name_prefix='phone')
     previews = ThreadPoolExecutor(1,thread_name_prefix='phone-preview')
+    panels = ThreadPoolExecutor(1,thread_name_prefix='admin')
+    compute = ThreadPoolExecutor(1,thread_name_prefix='archive-gpu')
+    controller = processing.Controller(cfg)
+    scanner = Scanner(cfg)
+    scans = ThreadPoolExecutor(2,thread_name_prefix='media-scan')
+    scan_wakeup = asyncio.Event()
+    compute_wakeup = asyncio.Event()
     preview_wakeup = asyncio.Event()
     uploads = asyncio.Semaphore(3)
     waiting = asyncio.Semaphore(80)
@@ -316,6 +327,32 @@ def create_app(account,cfg, *, edge=None):
             raise web.HTTPNotFound()
         return web.json_response(edge.pairing(request['account']))
 
+    def available():
+        result = []
+        for user in accounts.users.values():
+            try:
+                result.append((user,store(user)[0]))
+            except OSError:
+                result.append((user,None))
+        return result
+
+    async def admin(request):
+        if not request['account'].owner:
+            raise web.HTTPNotFound()
+        loop = asyncio.get_running_loop()
+        if request.method=='POST':
+            data = await body(request)
+            name = string(data,'archive',100)
+            target = accounts.users.get(name.casefold())
+            if not target or target.name!=name:
+                raise web.HTTPNotFound()
+            await loop.run_in_executor(panels,processing.change,store(target)[0],
+                                       data.get('stage'),data.get('enabled'))
+            preview_wakeup.set()
+            compute_wakeup.set()
+            scan_wakeup.set()
+        return web.json_response(await loop.run_in_executor(panels,controller.report,available()))
+
     async def api(request):
         action = request.match_info['name']
         loop = asyncio.get_running_loop()
@@ -354,7 +391,8 @@ def create_app(account,cfg, *, edge=None):
             pool = navigation
             fn = partial(incoming.navigation, inbox, tree if owner else None, await body(request))
         elif action=='status':
-            fn = partial(incoming.status, inbox, reader if owner else None)
+            pool = navigation
+            fn = partial(incoming.status, inbox, tree if owner else None, archive=True)
         elif action=='collect':
             fn = partial(save_selection,cfg,await body(request))
         else:
@@ -457,7 +495,15 @@ def create_app(account,cfg, *, edge=None):
             return web.Response(body=data,content_type='image/jpeg')
         result = await asyncio.get_running_loop().run_in_executor(pool,source.get,kind,asset_id,version)
         if kind=='details':
+            result = await asyncio.get_running_loop().run_in_executor(
+                media,processing.describe,inbox,asset_id,version,result)
             return web.json_response(result)
+        if kind=='video' and result.suffix.lower()=='.avi':
+            result = await movies.playback(result,asset_id,version,
+                                            request.headers.get('Prefer')=='respond-async',
+                                            None if source is files else inbox.root/'movies')
+            if result is None:
+                return web.Response(status=202,headers={'Retry-After':'2'})
         # Read exactly the validated file, never a sibling with a precompressed suffix.
         if kind=='original':
             result,name = result if source is inbox else (result,result.name)
@@ -472,6 +518,40 @@ def create_app(account,cfg, *, edge=None):
         return MediaResponse(result,headers=extra)
 
     warming = []
+
+    async def scan_media():
+        loop = asyncio.get_running_loop()
+        while True:
+            scan_wakeup.clear()
+            jobs = [loop.run_in_executor(scans,scanner.scan,box,user.owner)
+                    for user,box in available() if box and box.media]
+            for result in await asyncio.gather(*jobs,return_exceptions=True):
+                if isinstance(result,Exception):
+                    LOG.warning('Folder scan deferred (%s)',type(result).__name__)
+            if jobs:
+                preview_wakeup.set()
+                compute_wakeup.set()
+            try:
+                await asyncio.wait_for(scan_wakeup.wait(),timeout=120)
+            except asyncio.TimeoutError:
+                pass
+
+    async def run_gpu():
+        loop = asyncio.get_running_loop()
+        while True:
+            compute_wakeup.clear()
+            try:
+                job = await loop.run_in_executor(panels,controller.next_job,available())
+                if job:
+                    await loop.run_in_executor(compute,controller.run,*job)
+                    continue
+                await loop.run_in_executor(compute,controller.disconnect)
+            except Exception as exc:
+                LOG.warning('GPU worker postponed (%s)',type(exc).__name__)
+            try:
+                await asyncio.wait_for(compute_wakeup.wait(),timeout=20)
+            except asyncio.TimeoutError:
+                pass
 
     async def render_previews():
         loop = asyncio.get_running_loop()
@@ -496,14 +576,26 @@ def create_app(account,cfg, *, edge=None):
         loop = asyncio.get_running_loop()
         warm = loop.run_in_executor(views,reader.page,{})
         worker = asyncio.create_task(render_previews())
+        gpu = asyncio.create_task(run_gpu())
+        folders = asyncio.create_task(scan_media())
         yield
+        scanner.stopping = True
+        folders.cancel()
+        controller.stopping = True
+        gpu.cancel()
         worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        await asyncio.gather(worker,gpu,folders,return_exceptions=True)
+        await loop.run_in_executor(None,lambda:scans.shutdown(cancel_futures=True))
+        await loop.run_in_executor(compute,controller.disconnect)
+        await loop.run_in_executor(panels,controller.library.close)
+        compute.shutdown(cancel_futures=True)
+        panels.shutdown(cancel_futures=True)
         await asyncio.gather(warm,*warming,return_exceptions=True)
         await loop.run_in_executor(views,reader.close)
         await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)
         maps.close()
+        movies.close()
         for _, reconcile in stores.values():
             await loop.run_in_executor(audits,reconcile.close)
         for pool in (views,media,images,search,navigation,cartography,exports,imports,audits,previews):
@@ -518,6 +610,8 @@ def create_app(account,cfg, *, edge=None):
     app.router.add_post('/api/mobile/pair',pair)
     app.router.add_post('/api/password',sessions.edit)
     app.router.add_post('/api/users',sessions.edit)
+    app.router.add_get('/api/admin',admin)
+    app.router.add_post('/api/admin',admin)
     app.router.add_post('/api/logout',sessions.logout)
     app.router.add_get('/api/phone',phone_page)
     app.router.add_post('/api/phone/check',reconcile_phone)

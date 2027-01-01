@@ -148,6 +148,26 @@ dialog{max-height:92dvh;overflow:auto}dialog::backdrop{background:#0506119e;back
 .row{justify-content:space-between}
 .row>label{flex:1}
 #numbers p{display:flex;justify-content:space-between;margin:9px 0}
+#dashboard{width:min(880px,96vw);padding:17px;font-size:13px;font-variant-numeric:tabular-nums}
+#activity,#archives{display:grid;gap:10px;margin-top:12px}
+#activity{grid-template-columns:repeat(auto-fit,minmax(112px,1fr));color:var(--dim)}
+#activity>div{display:grid;gap:3px;padding:10px;border-radius:12px;background:var(--tint)}
+#activity strong,.jobHeader b,.working{color:var(--accent)}
+#archives{grid-template-columns:repeat(auto-fit,minmax(min(343px,100%),1fr))}
+.archiveCard{border:1px solid var(--edge);background:var(--bg);border-radius:16px;padding:13px;min-width:0}
+.archiveCard>.row>strong{font-size:15px;margin-right:auto;overflow-wrap:anywhere}
+.archiveCard>.sizes{padding:7px 0;color:var(--dim);flex-wrap:wrap}
+.archiveCard>.sizes>strong{font-size:13px;color:var(--text);margin:0 0 0 auto}
+.jobHeader{padding:7px 0 3px;border-top:1px solid var(--edge);font-size:11px;color:var(--dim)}
+.jobHeader span{margin-right:47px}
+.job{display:grid;grid-template-columns:1fr 36px;gap:12px;align-items:center;padding:6px 0}
+.job progress{display:block;width:100%;height:4px;margin:4px 0;accent-color:var(--accent)}
+.job.paused{color:var(--dim)}.job.paused progress{accent-color:var(--edge)}
+#archives input[type=checkbox]{appearance:none;cursor:pointer;flex:none;border:none;padding:3px;width:34px;height:20px;border-radius:20px;background:var(--edge)}
+#archives input:checked{background:var(--accent)}
+#archives input:before{display:block;content:'';height:14px;width:14px;border-radius:50%;background:white}
+#archives input:checked:before{background:var(--on);transform:translateX(14px)}
+#archives input:disabled{opacity:.55}.issues{color:#ffb879}
 #viewer{padding:0;inset:0;border:0;max-width:none;max-height:none;width:100%;height:100%;background:#080b12;color:white}
 #viewer[open]{display:flex;flex-direction:column}
 #viewer .row{padding:7px 16px}

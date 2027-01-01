@@ -389,16 +389,99 @@ async function navigate(){
   }
   countsKey='{}';countResult(nav);renderCollections();tags();refreshCounts();
 }
+function byteSize(size){
+  let unit=0;
+  while(size>=1000&&unit<5){size/=1000;unit++}
+  return size.toLocaleString('ru-RU',{maximumFractionDigits:2})+' '+['Б','КБ','МБ','ГБ','ТБ','ПБ'][unit];
+}
+$('showStats').onclick=()=>{$('settings').close();$('stats').click()};
 $('stats').onclick=async()=>{
   $('numbers').textContent='Загружаю…';$('processing').showModal();
   try{
     const values=await request('/api/status');$('numbers').replaceChildren();
-    for(const [key,title] of Object.entries({total:'Найдено файлов',metadata:'В каталоге',embeddings:'Поиск',faces:'Проверено на лица',captions:'Описания',errors:'Ошибки'})){
-      const line=el('p',title);line.append(el('strong',fmt(values[key]||0)));$('numbers').append(line);
-    }
-    $('numbers').append(el('p','Последние данные приложения'));
+    const row=(title,value)=>{
+      const line=el('p',title);line.append(el('strong',value));$('numbers').append(line);
+    };
+    $('numbers').append(el('h3',profile.user));
+    row('Фото',fmt(values.photos));
+    row('Видео',fmt(values.videos));
+    row('Файлов',fmt(values.original_files));
+    row('Объём оригиналов',byteSize(values.original_bytes));
   }catch{$('numbers').textContent='Нет данных'}
 };
+const jobNames={disk:'Папки на диске',preview:'Миниатюры',embedding:'Поиск по смыслу',faces:'Лица',caption:'Описания',location:'Места',video:'Анализ видео'};
+let reportTimer,reportId=0,changing=false;
+function dashboard(data){
+  const stages=data.archives.flatMap(a=>a.stages||[]),gpu=data.gpu;
+  const state={offline:'Нет связи',waiting_training:'Занят',gpu_unavailable:'Недоступен',working:'В работе',
+    ready:'Доступен',paused:'Доступен',disconnected:'Доступен'}[gpu.state]||'Подключение';
+  const sum=k=>fmt(stages.reduce((s,j)=>s+Number(j[k]),0));
+  const metric=(title,text)=>{const box=el('div');box.append(el('small',title),el('strong',text));return box};
+  $('activity').replaceChildren(metric('GPU · '+state,gpu.total?gpu.util+' %':'—'),
+    metric('Видеопамять',gpu.total?fmt(gpu.used)+' / '+fmt(gpu.total)+' МБ':'—'),
+    metric('В работе',sum('active')),metric('В очереди',sum('pending')),metric('За минуту',sum('recent')));
+  const controls=[];
+  function toggle(a,stage,checked){
+    const box=el('input');box.type='checkbox';box.checked=checked;box.disabled=changing;
+    box.setAttribute('aria-label',a.name+' · '+(jobNames[stage]||'Обработка'));
+    box.onchange=()=>readReport({archive:a.name,stage,enabled:box.checked});
+    controls.push(box);return box;
+  }
+  const focus=Array.from($('archives').querySelectorAll('input')).indexOf(document.activeElement);
+  const cards=data.archives.map(a=>{
+    const panel=el('section','','archiveCard'),title=el('div','','row');
+    title.append(el('strong',a.name));panel.append(title);
+    if(a.unavailable){panel.append(el('p','Архив недоступен','issues'));return panel}
+    title.append(el('span',a.enabled?'Обработка':'Пауза'),toggle(a,'all',a.enabled));
+    const sizes=el('div','','row sizes');
+    sizes.append(el('span','Фото · '+fmt(a.photos)),el('span','Видео · '+fmt(a.videos)),el('strong',byteSize(a.original_bytes)));
+    panel.append(sizes);
+    for(const job of a.stages){
+      if(['preview','embedding'].includes(job.id)){
+        const label=el('div','','row jobHeader');
+        label.append(el('b',job.id==='preview'?'Домашний сервер':'GPU'),el('span','Готово / В очереди'));
+        panel.append(label);
+      }
+      const line=el('div','','job'),work=el('div'),names=el('div','','row');
+      names.append(el('span',jobNames[job.id]),el('span',fmt(job.done)+' / '+fmt(job.pending)));
+      const bar=el('progress');bar.max=Math.max(1,job.done+job.pending+Number(job.active));bar.value=job.done;
+      work.append(names,bar);
+      const note=el('div','','row');
+      if(job.active)note.append(el('small',job.enabled&&a.enabled?'В работе':'Завершение','working'));
+      if(job.recent)note.append(el('small',fmt(job.recent)+' за минуту'));
+      if(job.errors)note.append(el('small','Ошибок · '+fmt(job.errors),'issues'));
+      if(note.children.length)work.append(note);
+      line.classList.toggle('paused',!a.enabled||!job.enabled);
+      line.append(work,toggle(a,job.id,job.enabled));panel.append(line);
+    }
+    if(a.unreadable)panel.append(el('small','Ошибки чтения при индексации · '+fmt(a.unreadable),'issues'));
+    return panel;
+  });
+  $('archives').replaceChildren(...cards);
+  if(focus>=0)controls[focus]?.focus({preventScroll:true});
+}
+async function readReport(change){
+  if(changing||!$('dashboard').open)return;
+  const id=++reportId;
+  clearTimeout(reportTimer);
+  if(change){changing=true;all('#archives input').forEach(node=>node.disabled=true)}
+  try{
+    const result=await request('/api/admin',change);
+    if(id===reportId&&$('dashboard').open){changing=false;dashboard(result)}
+  }catch{
+    if(id===reportId){
+      $('activity').textContent='Не удалось обновить данные. Повторяю запрос…';
+      $('archives').replaceChildren();
+    }
+  }finally{
+    if(id===reportId){changing=false;if($('dashboard').open)reportTimer=setTimeout(readReport,6000)}
+  }
+}
+$('admin').onclick=()=>{
+  $('settings').close();$('activity').textContent='Проверяю состояние очередей…';
+  $('dashboard').showModal();readReport();
+};
+$('dashboard').onclose=()=>{clearTimeout(reportTimer);$('archives').replaceChildren()};
 function tags(){
   const ranked=!!(state.q||state.similar||state.people||state.examples);
   $('title').textContent=state.q?'Результаты поиска':state.similar?'Похожие кадры':state.people||state.examples?'Люди':
@@ -811,6 +894,7 @@ function unlock(identity){
   if(profile.needs_change){editAccount(false);return}
   $('myArchive').textContent='Архив · '+profile.user;
   $('addUser').hidden=!profile.owner;
+  $('admin').hidden=!profile.owner;
   $('menu').title='Архив · '+profile.user;
   if(!profile.owner){
     for(const id of ['persons','places','mapToggle','add','collect','collections','stacks'])$(id).hidden=true;

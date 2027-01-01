@@ -6,11 +6,40 @@ from .library import filters
 from .phone import CAPTURE
 
 
-def status(inbox, library):
+def status(inbox, library, *, archive=False):
     result = library.status() if library else {}
+    if archive:
+        # Count before grouping into stacks. A Live Photo occupies two files.
+        result.update(photos=0, videos=0, original_files=0, original_bytes=0)
+        if library:
+            db = library.open().db
+            files, size, videos, paired = db.execute("""
+                SELECT count(*) AS originals, coalesce(sum(a.size),0) AS original_bytes,
+                count(*) FILTER (WHERE a.media_kind='video'
+                    AND a.id NOT IN (SELECT motion_id FROM live_items)) AS videos,
+                count(*) FILTER (WHERE a.id IN (SELECT motion_id FROM live_items
+                    WHERE photo_id IS NOT NULL)) AS paired
+                FROM assets AS a NOT INDEXED WHERE a.present=1
+                AND NOT EXISTS (SELECT 1 FROM trash WHERE asset_id=a.id)
+            """).fetchone()
+            result.update(photos=files-videos-paired, videos=videos,
+                          original_files=files, original_bytes=size)
     if inbox.database.is_file():
         with closing(inbox._open()) as db:
-            total = db.execute('SELECT count(*) FROM imports WHERE item IS NOT NULL').fetchone()[0]
+            if archive:
+                total, videos, paired, size = db.execute("""
+                    SELECT count(*), count(*) FILTER (WHERE json_extract(item,'$.media_kind')='video'),
+                        count(json_extract(spec,'$.parts.motion.size')),
+                        coalesce(sum(json_extract(spec,'$.parts.main.size')
+                            + coalesce(json_extract(spec,'$.parts.motion.size'),0)),0)
+                    FROM imports WHERE item IS NOT NULL
+                """).fetchone()
+                result['photos'] += total-videos
+                result['videos'] += videos
+                result['original_files'] += total+paired
+                result['original_bytes'] += size
+            else:
+                total = db.execute('SELECT count(*) FROM imports WHERE item IS NOT NULL').fetchone()[0]
         for field in ('total', 'metadata'):
             result[field] = result.get(field, 0) + total
     return result

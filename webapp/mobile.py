@@ -15,10 +15,10 @@ from .relay_io import pipe
 
 LOG = logging.getLogger(__name__)
 HEADER = 'X-FotoArchive-Device'
-READ = {'/api/me', '/api/navigation', '/api/status', '/api/phone'}
+READ = {'/api/me', '/api/navigation', '/api/status', '/api/phone', '/api/admin'}
 POST = {'/api/login', '/api/logout', '/api/password', '/api/page', '/api/counts',
         '/api/person', '/api/save-person', '/api/suggestions', '/api/collect',
-        '/api/phone/check', '/api/phone/begin', '/api/phone/finish'}
+        '/api/phone/check', '/api/phone/begin', '/api/phone/finish', '/api/admin'}
 
 
 def allowed(method, path):

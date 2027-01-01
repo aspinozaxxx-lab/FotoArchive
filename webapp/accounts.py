@@ -46,6 +46,13 @@ class Accounts:
         data = cfg.data_dir.resolve()
         base = os.environ.get('FOTOARCHIVE_ARCHIVES')
         self.root = Path(base) if base else data / 'archives'
+        if (data/'.vault-required').exists():
+            marker = self.root/'.fotoarchive-vault'
+            if (not marker.is_file() or marker.is_symlink() or
+                    marker.read_bytes()!=(data/'.vault-required').read_bytes() or
+                    not (data/'phone-inbox'/'imports.sqlite3').is_file() or
+                    not (data/'phone-inbox').resolve().is_relative_to(self.root)):
+                raise ValueError('archive volume not mounted')
         if not self.root.is_absolute() or (base and not self.root.is_dir()):
             raise ValueError('missing archive volume')
         photos = cfg.root.resolve()

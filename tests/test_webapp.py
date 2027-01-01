@@ -273,6 +273,21 @@ def test_files_and_selection(catalog,tmp_path):
         data.get('details',1,1)
 
 
+def test_archive_totals_count_live_once_include_both_sizes_and_ignore_trash(catalog):
+    from webapp.imports import status
+    from webapp.phone import PhoneInbox
+    with catalog.db:
+        catalog.db.execute("INSERT INTO live_parts VALUES(1,1,'test',0)")
+        catalog.db.execute("INSERT INTO live_parts VALUES(7,1,'test',1)")
+        catalog.db.execute("UPDATE assets SET size=5000000000 WHERE id=7")
+        catalog.db.execute("UPDATE assets SET present=0 WHERE id=8")
+        catalog.db.execute("INSERT INTO trash VALUES(9,'token','old',0,'id','moving')")
+    with closing(Library(catalog.cfg)) as lib:
+        result = status(PhoneInbox(catalog.cfg.data_dir/'inbox'),lib,archive=True)
+        assert (result['photos'],result['videos'],result['original_files'])==(7,0,8)
+        assert result['original_bytes']==5000000007
+
+
 def test_expiry():
     s = Sessions(dict(user='user',password_hash='unused'),lambda:now)
     s.tokens['idle'] = (1,1)
@@ -361,6 +376,45 @@ def test_https_auth_boundaries(catalog,tmp_path):
                 assert 'no-store' in r.headers['Cache-Control']
                 assert (await get('/media/original/7/2')).status==404
                 assert (await get('/media/video/7/1',Range='bytes=999-')).status==416
+                import av
+                avi = path.with_suffix('.AVI')
+                with av.open(str(avi),'w') as stream:
+                    track = stream.add_stream('mpeg4',rate=25)
+                    track.width,track.height,track.pix_fmt = 96,64,'yuv420p'
+                    track.codec_context.codec_tag='XVID'
+                    audio = stream.add_stream('libmp3lame',rate=48000)
+                    audio.layout = 'stereo'
+                    for n in range(310):
+                        frame = av.VideoFrame(96,64,'yuv420p')
+                        for plane in frame.planes:
+                            plane.update(bytes([n%255])*plane.buffer_size)
+                        stream.mux(track.encode(frame))
+                        samples = av.AudioFrame(format='s16',layout='stereo',samples=1920)
+                        samples.sample_rate=48000
+                        samples.planes[0].update(bytes(samples.planes[0].buffer_size))
+                        stream.mux(audio.encode(samples))
+                    stream.mux(track.encode())
+                    stream.mux(audio.encode())
+                original = avi.read_bytes()
+                with catalog.db:
+                    catalog.db.execute("UPDATE assets SET path=?,extension='.avi',size=?,mtime_ns=?,version=2 WHERE id=7",
+                        (str(avi),len(original),avi.stat().st_mtime_ns))
+                url = '/media/video/7/2'
+                cold = await get(url,Range='bytes=0-1',Prefer='respond-async')
+                assert cold.status==202 and cold.headers['Retry-After']=='2'
+                playback = await get(url)
+                assert playback.content_type=='video/mp4'
+                data = await playback.read()
+                assert 0<data.index(b'moov')<data.index(b'mdat')
+                with av.open(BytesIO(data)) as decoded:
+                    assert [s.name for s in decoded.streams]==['h264','aac']
+                    assert len(list(decoded.decode(video=0)))==310
+                with av.open(BytesIO(data)) as decoded:
+                    assert sum(frame.samples for frame in decoded.decode(audio=0))>=590000
+                part = await get(url,Range='bytes=201-301',Prefer='respond-async')
+                assert part.status==206 and (await part.read())==data[201:302]
+                assert await (await get('/media/original/7/2')).read()==original==avi.read_bytes()
+                assert (await get('/media/video/7/1')).status==404
                 assert (await post('logout',{})).status==200
                 assert (await get('/api/me',Cookie=COOKIE+'='+token.value)).status==401
                 for _ in range(5):

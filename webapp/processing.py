@@ -1,0 +1,334 @@
+"""Per-archive processing queues. The Windows snapshot is always read-only."""
+from collections import Counter
+from contextlib import closing
+import io
+import json
+import socket
+import sqlite3
+import time
+import zlib
+
+from fotoarchive.config import VIDEO_SEGMENT_MS, VIDEO_VERSION
+from fotoarchive.remote_protocol import pack
+from fotoarchive.remote_store import VERSIONS
+from . import imports, phone
+from .library import Library, Files
+
+MODELS = dict(VERSIONS, video=VIDEO_VERSION+':omni')
+STAGES = ('preview','disk','embedding','faces','caption','location','video')
+KEY = 'stage=? AND asset=? AND version=? AND model=? AND offset_ms=?'
+
+
+def flags(db):
+    return {'all': True, 'preview': True, 'disk': True} | {
+        name: bool(value) for name, value in db.execute('SELECT stage,enabled FROM processing_flags')
+    }
+
+
+def enabled(db, stage):
+    switches = flags(db)
+    return switches['all'] and switches.get(stage, False)
+
+
+def change(box, stage, value):
+    if stage not in ('all', *STAGES) or type(value) is not bool:
+        raise ValueError('invalid switch')
+    with closing(box._open()) as db:
+        db.execute('INSERT OR REPLACE INTO processing_flags VALUES(?,?)',(stage,int(value)))
+
+
+class Gateway:
+    """One SSH channel per active worker. The web container never has a key or token."""
+    def __init__(self, path):
+        self.socket = socket.socket(socket.AF_UNIX)
+        try:
+            self.socket.settimeout(45)
+            self.socket.connect(str(path))
+            self.stream = self.socket.makefile('rb')
+        except Exception:
+            self.socket.close()
+            raise
+
+    def request(self, op, data=b'', **fields):
+        self.socket.sendall(json.dumps(dict(op=op, **fields)).encode()+b'\n')
+        if data:
+            self.socket.sendall(data)
+        line = self.stream.readline(24*1024**2)
+        if not line.endswith(b'\n'):
+            raise ConnectionError
+        reply = json.loads(line)
+        if reply.get('state')=='unavailable':
+            raise ConnectionError
+        return reply
+
+    def close(self):
+        self.stream.close()
+        self.socket.close()
+
+
+def material(cfg, box, job):
+    """No paths, names, credentials or EXIF in the outbound media."""
+    stage, aid, version, _, offset = job
+    source = box if aid>=phone.BASE else Files(cfg)
+    raw = source.get('original', aid, version)
+    path = raw[0] if source is box else raw
+    point, more = '', None
+    if stage=='video':
+        from fotoarchive.video_content import decode_segment
+        duration = source.get('details',aid,version).get('duration_ms') or 0
+        if not duration:
+            import av
+            with av.open(str(path)) as clip:
+                duration = (clip.duration or 0)//1000
+        if duration<=offset:
+            raise ValueError('duration')
+        end = min(offset+VIDEO_SEGMENT_MS, duration)
+        st = path.stat()
+        segment = decode_segment(dict(path=path,size=st.st_size,mtime_ns=st.st_mtime_ns,
+                                      video_start_ms=offset,video_end_ms=end))
+        if end<duration:
+            more = end
+        payload = segment.encode()
+    else:
+        from PIL import Image
+        output = io.BytesIO()
+        if stage=='location':
+            from fotoarchive.location import Places, extract_location
+            with closing(Places(cfg)) as places:
+                point = places.enrich(extract_location(path)).get('geo_text') or ''
+            # The worker accepts a picture for every still-image job. The location
+            # model only needs the place text, so never upload the actual photo.
+            Image.new('RGB',(8,8)).save(output,format='PNG')
+        else:
+            from fotoarchive.media import open_rgb
+            with open_rgb(path) as image:
+                side = 2048 if stage=='faces' else 1024
+                image.thumbnail((side,side))
+                image.info.clear()
+                image.save(output,format='JPEG',quality=94)
+        payload = output.getvalue()
+    return pack(payload),point,more
+
+
+def save(box, job, value, more=None, failed=False):
+    data = None if failed else zlib.compress(json.dumps(value,ensure_ascii=False,allow_nan=False).encode(),1)
+    state = 'failed' if failed else 'done' if more is None else 'segment'
+    with closing(box._open()) as db:
+        db.execute('BEGIN IMMEDIATE')
+        db.execute('UPDATE analysis SET state=?,value=? WHERE '+KEY,(state,data,*job))
+        if more is not None and not failed:
+            db.execute('INSERT OR IGNORE INTO analysis(stage,asset,version,model,offset_ms) VALUES(?,?,?,?,?)',
+                       (*job[:4],more))
+        db.commit()
+
+
+def describe(box, aid, version, details):
+    if not box.database.is_file():
+        return details
+    with closing(box._open()) as db:
+        for stage,model,data in db.execute("""SELECT stage,model,value FROM analysis
+                WHERE stage IN ('caption','location') AND state='done' AND asset=? AND version=?""",(aid,version)):
+            if model!=MODELS[stage]:
+                continue
+            value = json.loads(zlib.decompress(data))
+            if stage=='caption' and isinstance(value,dict) and isinstance(value.get('description'),str):
+                details['description'] = value['description']
+            if stage=='location' and (place:=value['location'].get('geo_text')):
+                details['geo_text'] = place
+    return details
+
+
+class Controller:
+    def __init__(self,cfg):
+        self.cfg = cfg
+        self.library = Library(cfg)
+        self.socket = cfg.data_dir/'web-accounts'/'gpu.sock'
+        self.baseline = None
+        self.active = None
+        self.last = {}
+        self.gpu = dict(state='offline')
+        self.checked = -1e9
+        self.connection = None
+        self.order = 0
+        self.stopping = False
+        self.seeded = {}
+        self.catalog_jobs = []
+
+    def health(self):
+        if time.monotonic()-self.checked>=15:
+            try:
+                with closing(Gateway(self.socket)) as client:
+                    info = client.request('status')
+                    self.gpu = {k:info[k] for k in ('state','used','total','util','rate')}
+            except Exception:
+                self.gpu = dict(state='offline')
+            self.checked = time.monotonic()
+        return dict(self.gpu)
+
+    def catalogue(self):
+        # The portable snapshot is immutable for the lifetime of the service.
+        # Old 'running' rows are unfinished work, never evidence of a live worker.
+        if self.baseline is not None:
+            return self.baseline
+        db = self.library.open().db
+        counts = Counter()
+        counts['preview','done'] = db.execute("""SELECT count(*) FROM assets a NOT INDEXED
+            WHERE present=1 AND metadata_ready=1 AND coalesce(thumbnail,'')<>''
+            AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)""").fetchone()[0]
+        for stage,status,count in db.execute("""SELECT stage,status,count(*) FROM jobs INDEXED BY jobs_ready
+                WHERE status IN ('done','error') GROUP BY status,stage"""):
+            counts[stage,status] = count
+        rows = db.execute("""SELECT j.stage,a.id,a.version FROM jobs j INDEXED BY jobs_ready
+            CROSS JOIN assets a ON a.id=j.asset_id WHERE j.status IN ('pending','running')
+            AND j.file_version=a.version AND a.present=1 AND a.metadata_ready=1
+            AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)
+            AND (j.stage='location' OR (a.media_kind='video')=(j.stage='video'))""")
+        self.catalog_jobs = [(s,a,v,MODELS[s]) for s,a,v in rows if s in MODELS]
+        self.baseline = counts
+        return counts
+
+    def sync(self, box, owner):
+        base = self.catalogue() if owner else Counter()
+        with closing(box._open()) as db:
+            previous = self.seeded.get(box)
+            now = tuple(db.execute('SELECT count(*),max(id) FROM imports WHERE item IS NOT NULL').fetchone())
+            if previous==now:
+                return base
+            db.execute('BEGIN IMMEDIATE')
+            if owner and previous is None:
+                db.executemany('INSERT OR IGNORE INTO analysis(stage,asset,version,model) VALUES(?,?,?,?)',
+                               self.catalog_jobs)
+            for stage,model in MODELS.items():
+                db.execute("""INSERT OR IGNORE INTO analysis(stage,asset,version,model)
+                    SELECT ?,?+2*id,1,? FROM imports WHERE item IS NOT NULL
+                    AND (?='location' OR (json_extract(item,'$.media_kind')='video')=(?='video'))""",
+                           (stage,phone.BASE,model,stage,stage))
+            db.commit()
+            self.seeded[box] = now
+        return base
+
+    def report(self, accounts):
+        users = []
+        for user,box in accounts:
+            try:
+                if box is None:
+                    raise FileNotFoundError
+                base = self.sync(box,user.owner)
+                info = imports.status(box,self.library if user.owner else None,archive=True)
+                with closing(box._open()) as db:
+                    options = flags(db)
+                    total = db.execute('SELECT count(*) FROM imports WHERE item IS NOT NULL').fetchone()[0]
+                    waiting,errors = db.execute('SELECT count(*),count(*) FILTER(WHERE failures>0) FROM preview_jobs').fetchone()
+                    counts = Counter(base)
+                    counts['preview','done'] += max(0,total-waiting)
+                    counts['preview','pending'] = waiting
+                    counts['preview','retry'] = errors
+                    if box.media:
+                        added,failed = db.execute("""SELECT count(*) FILTER(WHERE error=0),
+                            count(*) FILTER(WHERE error=1) FROM disk_files""").fetchone()
+                        counts['disk','done'] = base['metadata','done']+added
+                        counts['disk','pending'] = box.scan_pending
+                        counts['disk','failed'] = failed
+                    for stage,model,state,n in db.execute("""SELECT stage,model,state,count(*) FROM analysis
+                            WHERE state<>'segment' GROUP BY stage,state,model"""):
+                        if MODELS.get(stage)==model:
+                            counts[stage,state] += n
+                stages = []
+                for key in STAGES:
+                    if key=='disk' and not box.media:
+                        continue
+                    active = box.rendering if key=='preview' else self.active==(box,key)
+                    if key=='disk':
+                        active = box.scanning
+                    pending = max(0,counts[key,'pending']-int(active))
+                    times = box.recent_previews if key=='preview' else self.last.get((box,key),())
+                    if key=='disk':
+                        times = box.scan_recent
+                    stages.append(dict(id=key,enabled=options.get(key,False),done=counts[key,'done'],
+                        pending=pending,active=active,errors=counts[key,'failed']+counts[key,'error']+counts[key,'retry'],
+                        recent=sum(t>time.monotonic()-60 for t in times)))
+                users.append(dict(name=user.name,enabled=options['all'],stages=stages,
+                    photos=info['photos'],videos=info['videos'],original_bytes=info['original_bytes'],
+                    unreadable=base['metadata','error']))
+            except (OSError,ValueError,sqlite3.Error):
+                users.append(dict(name=user.name,unavailable=True))
+        return dict(archives=users,gpu=self.health())
+
+    def next_job(self,accounts):
+        candidates = []
+        for user,box in accounts:
+            if box is None or not box.database.is_file():
+                continue
+            try:
+                with closing(box._open()) as db:
+                    options = flags(db)
+                    stages = [k for k in MODELS if options.get(k)]
+                    if not options['all'] or not stages:
+                        continue
+                    self.sync(box,user.owner)
+                    for stage in stages:
+                        row = db.execute("""SELECT stage,asset,version,model,offset_ms FROM analysis
+                            WHERE stage=? AND state='pending' AND model=? ORDER BY asset DESC LIMIT 1""",
+                            (stage,MODELS[stage])).fetchone()
+                        if row:
+                            candidates.append((user,box,tuple(row)))
+            except (OSError,ValueError,sqlite3.Error):
+                continue
+        if candidates:
+            self.order = (self.order+1)%len(candidates)
+            return candidates[self.order]
+
+    def disconnect(self):
+        if self.connection:
+            self.connection.close()
+            self.connection = None
+
+    def run(self, user, box, job):
+        """One confirmed result at a time. A broken channel leaves the job pending."""
+        stage = job[0]
+        try:
+            with closing(box._open()) as db:
+                if not enabled(db,stage):
+                    return
+            self.active = box,stage
+            if not self.connection:
+                self.connection = Gateway(self.socket)
+            client = self.connection
+            try:
+                data,location,more = material(self.cfg,box,job)
+            except Exception:
+                save(box,job,None,failed=True)
+                return
+            with closing(box._open()) as db:
+                if self.stopping or not enabled(db,stage):
+                    return
+            reply = client.request('start',data,stage=stage,size=len(data),location=location,
+                                   scope=user.archive_id,version=job[3])
+            if reply['state']!='submitted':
+                raise ConnectionError
+            deadline = time.monotonic()+1800
+            while not self.stopping and time.monotonic()<deadline:
+                time.sleep(1)
+                result = client.request('poll')
+                state = result['state']
+                if state in ('done','failed'):
+                    ok = state=='done'
+                    save(box,job,result.get('value'),more,failed=not ok)
+                    if ok:
+                        self.completed(box,stage)
+                    client.request('ack',saved=ok)
+                    return
+                if state in ('gpu_unavailable','waiting_training'):
+                    raise ConnectionError
+            raise TimeoutError
+        except Exception:
+            self.disconnect()
+            self.checked = -1e9
+            raise
+        finally:
+            self.active = None
+
+    def completed(self,box,stage):
+        key = box,stage
+        now = time.monotonic()
+        self.last[key] = [t for t in self.last.get(key,()) if t>now-60]+[now]

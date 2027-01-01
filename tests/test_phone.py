@@ -3,6 +3,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
+from pathlib import Path
 import json
 import secrets
 import ssl
@@ -381,6 +382,133 @@ def test_video_pagination_and_invalid_media(inbox, tmp_path):
     assert inbox.get('video',card['id'],1).read_bytes() == movie
 
 
+def test_vault_files_index_in_place_and_reconcile(tmp_path,catalog,monkeypatch):
+    from webapp import disk, processing, imports
+    from webapp.reconcile import Reconciler
+    monkeypatch.setattr(phone,'RESERVE',0)
+    root = tmp_path/'vault'
+    root.mkdir()
+    (root/'.fotoarchive-vault').touch()
+    box = phone.PhoneInbox(root/'archive',archive_id='test')
+    box.root.mkdir()
+    box.create_private()
+    folder = box.media/'2020'/'Поездка'
+    folder.mkdir(parents=True)
+    original = folder/'Снимок.JPG'
+    data = photo()
+    original.write_bytes(data)
+    hidden = box.media/'.private'
+    hidden.mkdir()
+    (hidden/'copy.jpg').write_bytes(data)
+    foreign = tmp_path/'foreign.jpg'
+    foreign.write_bytes(data)
+    (folder/'linked.jpg').symlink_to(foreign)
+    (folder/'folder').symlink_to(tmp_path,target_is_directory=True)
+    scanner = disk.Scanner(catalog.cfg)
+    scanner.scan(box,False)
+    assert imports.status(box,None,archive=True)['photos']==0  # still being copied
+    processing.change(box,'disk',False)
+    scanner.scan(box,False,0)
+    assert imports.status(box,None,archive=True)['photos']==0
+    processing.change(box,'disk',True)
+    scanner.scan(box,False,0)
+    assert box.page(0,20)['total']==0
+    assert imports.status(box,None,archive=True)['photos']==1
+    item = box.catalog_page(None,{'folder':'С диска/2020'})['items'][0]
+    aid = item['id']
+    assert box.get('original',aid,1)[0].samefile(original)
+    assert box.render_next() and box.get('thumb',aid,1).is_file()
+    check = Reconciler(None,box)
+    assert check.check({'items':[{'files':[resource(data,'image.jpg')]}]})['results']==['inbox']
+    scanner.scan(box,False,0)
+    assert not box.render_next()
+    assert [p for p in box.media.rglob('main.jpg')]==[]
+    original.write_bytes(photo('PNG'))
+    with pytest.raises(FileNotFoundError):
+        box.get('original',aid,1)
+    scanner.scan(box,False,0)
+    assert box.catalog_page(None,{})['total']==1
+    assert box.catalog_page(None,{})['items'][0]['id']!=aid
+    assert original.read_bytes()==photo('PNG')
+    original.unlink()
+    original.symlink_to(foreign)
+    with pytest.raises(FileNotFoundError):
+        box.get('original',aid+2,1)
+
+
+def test_vault_owner_keeps_snapshot_and_archive_separate(catalog,monkeypatch):
+    from webapp import disk,imports,processing
+    from webapp.library import Library
+    from contextlib import closing
+    from types import SimpleNamespace
+    monkeypatch.setattr(phone,'RESERVE',0)
+    root = catalog.cfg.data_dir/'archives'
+    root.mkdir(exist_ok=True)
+    (root/'.fotoarchive-vault').touch()
+    media = root/'primary'/'Media'
+    folder = media/'2003'
+    folder.mkdir(parents=True)
+    (folder/'a.jpg').write_bytes(photo())
+    (folder/'new.jpg').write_bytes(photo())
+    try:
+        (catalog.cfg.data_dir/'phone-inbox').symlink_to('archives/primary',target_is_directory=True)
+    except OSError:
+        pytest.skip('requires links')
+    box = phone.PhoneInbox(catalog.cfg.data_dir/'phone-inbox')
+    uid,aid = publish(box,photo('PNG'),'still.png')
+    original = box.get('original',aid,1)[0]
+    assert original.is_relative_to(media/'FotoArchive-Uploads')
+    scanner = disk.Scanner(catalog.cfg)
+    scanner.scan(box,True,0)
+    assert box.page(0,20)['total']==1
+    with closing(Library(catalog.cfg)) as lib:
+        assert imports.status(box,lib,archive=True)['original_files']==12
+    controller = processing.Controller(catalog.cfg)
+    report = controller.report([(SimpleNamespace(owner=True,name='primary'),box)])
+    controller.library.close()
+    assert report['archives'][0]['photos']==11
+    assert not any(s['active'] for s in report['archives'][0]['stages'])
+    assert original.read_bytes()==photo('PNG')
+
+
+def test_gpu_queue_scoped_resume_and_local_results(inbox,catalog,monkeypatch):
+    from webapp import processing
+    from types import SimpleNamespace
+    from fotoarchive.remote_protocol import unpack
+    _,aid = publish(inbox,photo())
+    accounts = [(SimpleNamespace(name='sample',owner=False,archive_id='sample'),inbox)]
+    controller = processing.Controller(catalog.cfg)
+    class Fake:
+        def __init__(self,path):
+            pass
+        def request(self,op,data=b'',**kw):
+            if op=='start':
+                assert kw['stage']=='caption' and kw['scope']=='sample'
+                assert 'exif' not in Image.open(BytesIO(unpack(data))).info
+                return {'state':'submitted'}
+            if op=='poll':
+                return {'state':'done','value':{'description':'Тест'}}
+            assert op=='ack' and kw['saved']
+            return {'state':'ok'}
+        def close(self):
+            pass
+    monkeypatch.setattr(processing,'Gateway',Fake)
+    monkeypatch.setattr(processing.time,'sleep',lambda _:None)
+    assert not controller.next_job(accounts)
+    processing.change(inbox,'caption',True)
+    job = controller.next_job(accounts)
+    assert job and job[2][1]==aid
+    processing.change(inbox,'all',False)
+    controller.run(*job)
+    assert not controller.next_job(accounts)
+    processing.change(inbox,'all',True)
+    controller.run(*controller.next_job(accounts))
+    assert not controller.next_job(accounts)
+    assert processing.describe(inbox,aid,1,{})['description']=='Тест'
+    assert not processing.describe(inbox,aid,2,{})
+    controller.disconnect()
+
+
 def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
     pytest.importorskip('aiohttp')
     from aiohttp import web, ClientSession, CookieJar
@@ -445,6 +573,9 @@ def test_real_https_live_pair_and_permissions(inbox, tmp_path, catalog):
                 assert page['total'] == 1 and not page['more']
                 item = page['items'][0]
                 assert item['media_kind'] == 'photo' and item['live_id'] == aid+1
+                stats = await (await get('/api/status')).json()
+                assert (stats['photos'],stats['videos'],stats['original_files']) == (10,1,12)
+                assert stats['original_bytes'] == 10+len(still)+len(movie)
                 legacy = await (await post('page', dict(sort='added', limit=4))).json()
                 mixed = await (await post('page', dict(sort='added', limit=4, include_phone=True))).json()
                 assert mixed['phone_total'] == 1 and mixed['items'][0]['id'] == aid

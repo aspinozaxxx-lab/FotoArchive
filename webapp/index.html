@@ -61,7 +61,7 @@
     <h3>Подборки</h3>
     <div id="collections"></div>
     <button id="add" data-icon="plus">В подборку</button>
-    <button id="stats" data-icon="process">Обработка</button>
+    <button id="stats" data-icon="process">Сведения об архиве</button>
   </aside>
   <section id="workspace">
     <div class="actions">
@@ -94,8 +94,14 @@
 <dialog id="settings"><div class="row"><h2 id="myArchive">Фотоархив</h2><button data-close data-icon="x" title="Закрыть"></button></div>
   <button id="importMenu" data-icon="folder">Загрузить папку</button>
   <button id="changePassword" data-icon="key">Сменить пароль</button>
+  <button id="showStats" data-icon="process">Сведения об архиве</button>
+  <button id="admin" data-icon="sliders" hidden>Администрирование</button>
   <button id="addUser" data-icon="people" hidden>Создать архив пользователя</button>
   <button id="logout" data-icon="logout">Выйти</button>
+</dialog>
+<dialog id="dashboard">
+  <div class="row"><h2>Администрирование</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <div id="activity" role="status"></div><div id="archives"></div>
 </dialog>
 <dialog id="credentials"><form id="accountForm">
   <div class="row"><h2 id="accountTitle">Смена пароля</h2><button type="button" id="closeAccount" data-icon="x" title="Закрыть"></button></div>
@@ -175,7 +181,7 @@
   <p id="saveResult" role="alert"></p>
   <button class="primary">Сохранить</button>
 </form></dialog>
-<dialog id="processing"><div class="row"><h2>Обработка</h2><button data-close data-icon="x" title="Закрыть"></button></div><div id="numbers"></div></dialog>
+<dialog id="processing"><div class="row"><h2>Сведения об архиве</h2><button data-close data-icon="x" title="Закрыть"></button></div><div id="numbers"></div></dialog>
 <dialog id="viewer">
   <div class="row"><strong id="caption"></strong>
     <button id="liveToggle" hidden aria-pressed="false" title="Включить движение или показать неподвижный снимок">◉ LIVE</button>
