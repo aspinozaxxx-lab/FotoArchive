@@ -12,7 +12,7 @@ import zlib
 from fotoarchive.config import VIDEO_SEGMENT_MS, VIDEO_VERSION
 from fotoarchive.remote_protocol import digest, pack
 from fotoarchive.remote_store import VERSIONS
-from . import imports, phone
+from . import import_stacks, imports, phone
 from .library import Library, Files
 
 MODELS = dict(VERSIONS, video=VIDEO_VERSION+':omni')
@@ -166,7 +166,9 @@ def save(box, job, value, more=None, failed=False):
     state = 'failed' if failed else 'done' if more is None else 'segment'
     with closing(box._open()) as db:
         db.execute('BEGIN IMMEDIATE')
-        db.execute('UPDATE analysis SET state=?,value=? WHERE '+KEY,(state,data,*job))
+        changed = db.execute('UPDATE analysis SET state=?,value=? WHERE '+KEY,(state,data,*job))
+        if changed.rowcount:
+            import_stacks.analyzed(db, job)
         if more is not None and not failed:
             db.execute('INSERT OR IGNORE INTO analysis(stage,asset,version,model,offset_ms) VALUES(?,?,?,?,?)',
                        (*job[:4],more))

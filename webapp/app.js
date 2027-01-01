@@ -746,7 +746,7 @@ async function fetchPage(anchor=null){
   progress.textContent='Загружаю…';
   let success=false;
   try{
-    const p=await request('/api/page',{...state,include_phone:true,expanded:[...expanded],offset:anchor?anchor.start:rows.length});
+    const p=await request('/api/page',{...state,include_phone:true,import_stacks:true,expanded:[...expanded],offset:anchor?anchor.start:rows.length});
     if(gen!==epoch)return;
     if(p.points)mapPoints(p.points);
     if(anchor)rows.length=anchor.start;
@@ -982,7 +982,7 @@ function unlock(identity){
   $('admin').hidden=!profile.owner;
   $('menu').title='Архив · '+profile.user;
   if(!profile.owner){
-    for(const id of ['persons','places','mapToggle','add','collect','collections','stacks'])$(id).hidden=true;
+    for(const id of ['persons','places','mapToggle','add','collect','collections'])$(id).hidden=true;
     $('collections').previousElementSibling.hidden=true;
     $('query').placeholder='Имя файла или папки';
   }

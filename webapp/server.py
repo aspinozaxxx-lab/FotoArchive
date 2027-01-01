@@ -364,6 +364,9 @@ def create_app(account,cfg, *, edge=None):
         inbox = request['inbox']
         if action=='page':
             data = await body(request)
+            # Earlier iPhone clients explicitly skip imported IDs when expanding a stack.
+            if data.get('include_phone') is True and 'import_stacks' not in data:
+                data['import_stacks'] = False
             if not owner:
                 fn = partial(inbox.catalog_page, None, data)
             elif any(data.get(k) for k in ('q','similar','people','examples')):

@@ -16,6 +16,7 @@ from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
 from fotoarchive.navigation import navigation_counts
 from fotoarchive.search_session import SearchSession
 from . import visibility
+from .import_stacks import ORDER_HINT
 
 CARD = ('id','version','filename','folder','captured_at','media_kind','extension','width','height',
         'duration_ms','timestamp_ms','stack_count','stack_key','stack_expanded','live_id','live_version')
@@ -360,6 +361,14 @@ class Library:
             cmd = dict(id=1,filters=vars(flt),presentation=opts)
             _,sess,_ = self.views.select(cmd,lambda:False,filters=flt)
         p = sess.page(offset=offset,limit=limit,expand=True)
+        if ORDER_HINT in data and sess.mode == 'browse' and opts['stacks']:
+            ids = [a['id'] for a in p['items'] if (a.get('stack_count') or 0) > 1]
+            if ids:
+                marks = ','.join('?' for _ in ids)
+                for row in sess.catalog.db.execute(f"""SELECT m.asset_id,a.id,a.captured_at,a.filename
+                    FROM grouped_matches m JOIN active_search s ON s.ordinal=m.first
+                    JOIN assets a ON a.id=s.asset_id WHERE m.asset_id IN ({marks})""",ids):
+                    data[ORDER_HINT][row[0]] = dict(id=row[1],captured_at=row[2],filename=row[3])
         result = dict(items=[project(a,CARD) for a in p['items']],total=p['page_total'],
                     files=sess.total if sess.mode=='browse' else p['page_total'],
                     more=bool(p['has_more']),offset=offset)

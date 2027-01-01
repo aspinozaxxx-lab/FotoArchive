@@ -18,11 +18,11 @@ import tempfile
 from threading import Lock
 import time
 from fotoarchive.config import VIDEO_FORMATS
-from . import visibility
+from . import import_stacks, visibility
+from .import_stacks import BASE, CAPTURE, ORDER_HINT
 
-from .library import CARD, SORTS, detail_coordinates, filters, number, project, safe_file, string
+from .library import CARD, SORTS, detail_coordinates, filters, number, project, safe_file, string, strings
 
-BASE = 10**12
 CHUNK = 4 * 1024**2
 RESERVE = 20 * 1024**3
 MOVIES = {'.mov', '.mp4', '.m4v'}
@@ -34,7 +34,6 @@ JPEG_SUFFIXES = {'.jpg', '.jpeg'}
 STILL_SUFFIX = {'HEIF': '.heic', 'PNG': '.png', 'GIF': '.gif', 'WEBP': '.webp',
                 'BMP': '.bmp', 'TIFF': '.tif', 'AVIF': '.avif'}
 DIGEST = re.compile('[a-f0-9]{64}')
-CAPTURE = "coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),'')"
 ASCII_FOLD = str.maketrans('ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz')
 
 
@@ -198,6 +197,8 @@ class PhoneInbox:
         self.rendering = False
         self.recent_previews = []
         self.init_lock = Lock()
+        self.burst_lock = Lock()
+        self.burst_view = None
         self.initialized = False
         self.video_locks = [Lock() for _ in range(8)]
 
@@ -277,6 +278,7 @@ class PhoneInbox:
                                 coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),''),
                                 id) WHERE item IS NOT NULL;
                         ''')
+                        import_stacks.initialize(db)
                     self.initialized = True
         db = self._connect()
         db.row_factory = sqlite3.Row
@@ -349,6 +351,7 @@ class PhoneInbox:
         with db:
             db.execute('UPDATE imports SET item=?,spec=?,updated=? WHERE uid=?',
                        (json.dumps(item), json.dumps(spec), int(time.time()), uid))
+            import_stacks.publish(db, row['id'])
             if needs_render:
                 db.execute('INSERT OR IGNORE INTO preview_jobs(id) SELECT id FROM imports WHERE uid=?', (uid,))
 
@@ -570,6 +573,14 @@ class PhoneInbox:
     def catalog_page(self, library, data):
         """Merge two read-only views. Keep the desktop snapshot and search index untouched."""
         hidden = visibility.snapshot(self)
+        expanded = strings(data,'expanded',512)
+        grouping = (data.get('stacks',True) is True and data.get('import_stacks',True) is True
+                    and not data.get('q') and data.get('media_kind')!='video')
+        # A burst occupies the sort position of its first match, even on a
+        # page starting halfway through the expanded burst in either source.
+        anchors = {}
+        data = dict(data,expanded=[k for k in expanded if not k.startswith('i:')])
+        data[ORDER_HINT] = anchors
         if library is None:
             filters(data)
             base = dict(items=[], files=0, total=0, more=False, offset=number(data.get('offset',0),0,10000000))
@@ -611,13 +622,26 @@ class PhoneInbox:
         offset, limit = base['offset'], data.get('limit', 72)
         with closing(self._open()) as db:
             db.create_function('fold', 1, str.casefold)
+            import_stacks.repair(db)
             db.execute('BEGIN')
             where += visibility.import_clause(db, hidden)
-            count = db.execute(f'SELECT count(*) FROM imports WHERE {where}', params).fetchone()[0]
+            revision = db.execute('SELECT revision FROM burst_state').fetchone()[0]
+            if grouping:
+                key = (revision,where,tuple(params),order,hidden)
+                with self.burst_lock:
+                    view = self.burst_view
+                    if view is None or view.key != key:
+                        view = self.burst_view = import_stacks.View(db,key,where,params,order)
+                    visible, opened = view.expand(expanded)
+                count, files = len(visible), view.files
+            else:
+                count = files = db.execute(f'SELECT count(*) FROM imports WHERE {where}', params).fetchone()[0]
             if not count:
-                return base | {'phone_total': 0}
+                return base | {'phone_total': 0, 'phone_revision':revision}
 
             def phone(start, amount):
+                if grouping:
+                    return view.page(db,self._card,start,amount,visible,opened,anchors)
                 sql = f'SELECT item,{CAPTURE} FROM imports WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?'
                 return [self._card(r) for r in db.execute(sql, [*params, amount, start])]
 
@@ -629,6 +653,7 @@ class PhoneInbox:
                 return library.page(dict(data, offset=start, limit=amount),hidden)['items']
 
             def earlier(a, b):
+                a, b = anchors.get(a['id'],a), anchors.get(b['id'],b)
                 if sort == 'added':
                     return a['id'] > b['id']
                 if sort == 'name':
@@ -637,8 +662,8 @@ class PhoneInbox:
                 return x < y if sort == 'oldest' else x > y
 
             total = base['total'] + count
-            result = dict(total=total, files=base['files']+count, offset=offset, more=offset+limit < total,
-                          phone_total=count, items=[])
+            result = dict(total=total, files=base['files']+files, offset=offset, more=offset+limit < total,
+                          phone_total=files, phone_revision=revision, items=[])
             if offset >= total:
                 return result
             # Binary partition: count the phone items before this page. Never

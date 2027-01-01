@@ -10,6 +10,7 @@ import unicodedata
 
 from fotoarchive.catalog import Catalog
 from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
+from . import import_stacks
 from .phone import BASE
 from .processing import enabled
 
@@ -83,10 +84,12 @@ def publish(box, main, info, motion=None):
                     db.execute('DELETE FROM preview_jobs WHERE id=?',(row[0],))
                     db.execute('DELETE FROM analysis WHERE asset=?',(BASE+2*row[0],))
                     db.execute('DELETE FROM imports WHERE id=?',(row[0],))
+                    import_stacks.publish(db, row[0])
                 db.execute('DELETE FROM disk_files WHERE uid=?',(old[0],))
             db.execute('INSERT OR REPLACE INTO disk_files VALUES(?,?,?,?,0)',
                        (part['local'],part['size'],part['mtime'],uid))
         db.execute('UPDATE imports SET item=? WHERE id=?',(json.dumps(item),index))
+        import_stacks.publish(db, index)
         db.execute('INSERT INTO preview_jobs(id) VALUES(?)',(index,))
         db.commit()
     now = time.monotonic()
