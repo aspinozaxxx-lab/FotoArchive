@@ -11,6 +11,8 @@ let profile=null;
 const scoped = path => path+'?session='+encodeURIComponent(profile.session);
 const media = (a,kind) => scoped('/media/'+kind+'/'+a.id+'/'+a.version);
 const icons = {
+  eye:'M2 12Q12 -3 22 12Q12 27 2 12ZM9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12',
+  slash:'M3 3L21 21M8 6Q16 3 22 12L19 16M5 8L2 12Q8 21 16 18M10 10Q8 15 14 14',
   key:'M14 4A5 5 0 1 1 12 12L4 20H2V16L10 8A5 5 0 0 1 14 4M15 7H16M5 14L8 17',
   face:'M3 9V4H8M16 4H21V9M21 15V20H16M8 20H3V15M9 10V11M15 10V11M9 14Q12 17 15 14',
   panel:'M3 4H21V20H3ZM15 4V20',books:'M4 5V20M8 5V20M12 5V20M16 5L21 20',
@@ -375,6 +377,8 @@ function exportCollection(record){
 }
 async function navigate(){
   nav=await request('/api/navigation');
+  rangeReady=false;
+  $('histogram').getContext('2d').clearRect(0,0,$('histogram').width,$('histogram').height);
   if(nav.bounds?.every(Boolean)){
     minDay=day(nav.bounds[0]);maxDay=day(nav.bounds[1]);rangeReady=true;
     for(const field of [form.elements.date_from,form.elements.date_to]){
@@ -395,6 +399,86 @@ function byteSize(size){
   return size.toLocaleString('ru-RU',{maximumFractionDigits:2})+' '+['Б','КБ','МБ','ГБ','ТБ','ПБ'][unit];
 }
 $('showStats').onclick=()=>{$('settings').close();$('stats').click()};
+{
+  const dialog=$('visibility'),list=$('visibilityList'),find=$('visibilityFind'),back=$('visibilityBack');
+  const status=$('visibilityStatus'),tabs=[$('visibilityAll'),$('visibilityHidden')];
+  const parentOf=path=>path.slice(0,Math.max(0,path.lastIndexOf('/')));
+  let folders=[],branches=new Set(),hidden=new Set(),parent='',only=false,dirty=false,saving=false,serial=0;
+  function excluded(path){
+    for(let p=path;p;p=parentOf(p))if(hidden.has(p))return p;
+    return '';
+  }
+  function render(reset=true){
+    const needle=find.value.toLocaleLowerCase().trim(),flat=only||!!needle;
+    for(const [index,tab] of tabs.entries()){
+      const active=!!index===only;
+      tab.classList.toggle('on',active);tab.setAttribute('aria-pressed',String(active));
+    }
+    tabs[1].textContent='Скрытые · '+fmt(hidden.size);
+    back.hidden=flat||!parent;back.textContent='‹  '+parent;
+    const fragment=document.createDocumentFragment(),top=reset?0:list.scrollTop;
+    for(const [path,count] of folders){
+      if(only&&!hidden.has(path))continue;
+      if(needle?!path.toLocaleLowerCase().includes(needle):!only&&parentOf(path)!==parent)continue;
+      const outer=excluded(parentOf(path)),off=!!outer||hidden.has(path),nested=branches.has(path)&&!only;
+      const row=el('div','','row'),label=flat?path:path.slice(path.lastIndexOf('/')+1);
+      const open=button('',()=>{parent=path;find.value='';render()},'folder');
+      open.title=path;open.className='branch';open.disabled=!nested;
+      const name=el('span',label);
+      if(outer)name.append(el('small','Скрыта вместе с «'+outer+'»'));
+      open.append(name,el('small',fmt(count)),el('b',nested?'›':''));
+      const toggle=button('',()=>save(path,!off),off?'slash':'eye');
+      toggle.title=outer?'Сначала покажите «'+outer+'»':(off?'Показать ':'Скрыть ')+path;
+      toggle.setAttribute('aria-label',toggle.title);toggle.disabled=!!outer||saving;
+      row.classList.toggle('excluded',off);row.append(open,toggle);fragment.append(row);
+    }
+    if(!fragment.childElementCount)fragment.append(el('p',only&&!needle?'Скрытых папок нет':'Папок не найдено'));
+    list.replaceChildren(fragment);list.scrollTop=top;
+  }
+  async function loadFolders(){
+    const ticket=++serial;
+    status.textContent='Загружаю папки…';list.replaceChildren();
+    try{
+      const result=await request('/api/folders');
+      if(ticket!==serial)return;
+      folders=result.folders;branches=new Set(folders.map(([path])=>parentOf(path)));
+      hidden=new Set(result.hidden);status.textContent='';render();
+    }catch{
+      if(ticket===serial)status.replaceChildren(el('span','Список папок недоступен '),button('Повторить',loadFolders));
+    }
+  }
+  async function save(folder,hide){
+    if(saving)return;
+    dirty=saving=true;status.textContent='Сохраняю…';list.inert=true;
+    try{
+      hidden=new Set((await request('/api/folders',{folder,hidden:hide})).hidden);
+      status.textContent='';
+    }catch{
+      await loadFolders();
+      if(!status.textContent&&hidden.has(folder)!==hide)status.textContent='Не удалось сохранить. Повторите ещё раз.';
+    }finally{
+      list.inert=false;saving=false;
+      if(dialog.open)render(false);else refresh();
+    }
+  }
+  function refresh(){
+    if(!dirty||saving)return;
+    dirty=false;
+    if(excluded(state.folder))delete state.folder;
+    counterId++;countsKey='';nav.folders=[];lastHistogram=[];
+    $('folderTitle').removeAttribute('aria-busy');
+    reload();navigate().catch(()=>notify('Не удалось обновить список папок'));
+  }
+  tabs.forEach((tab,i)=>tab.onclick=()=>{only=!!i;render()});
+  back.onclick=()=>{parent=parentOf(parent);render()};
+  find.oninput=()=>render();
+  dialog.onclose=()=>{serial++;refresh()};
+  $('showVisibility').onclick=()=>{
+    if(saving)return;
+    $('settings').close();parent=find.value='';only=false;folders=[];hidden.clear();render();
+    dialog.showModal();loadFolders();
+  };
+}
 $('stats').onclick=async()=>{
   $('numbers').textContent='Загружаю…';$('processing').showModal();
   try{

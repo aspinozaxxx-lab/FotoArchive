@@ -93,11 +93,21 @@
 </main>
 <dialog id="settings"><div class="row"><h2 id="myArchive">Фотоархив</h2><button data-close data-icon="x" title="Закрыть"></button></div>
   <button id="importMenu" data-icon="folder">Загрузить папку</button>
+  <button id="showVisibility" data-icon="eye">Видимость папок</button>
   <button id="changePassword" data-icon="key">Сменить пароль</button>
   <button id="showStats" data-icon="process">Сведения об архиве</button>
   <button id="admin" data-icon="sliders" hidden>Администрирование</button>
   <button id="addUser" data-icon="people" hidden>Создать архив пользователя</button>
   <button id="logout" data-icon="logout">Выйти</button>
+</dialog>
+<dialog id="visibility" aria-labelledby="visibilityTitle">
+  <div class="row"><h2 id="visibilityTitle">Видимость папок</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <input id="visibilityFind" type="search" placeholder="Поиск по папкам" aria-label="Поиск по папкам" autocomplete="off">
+  <div class="seg"><button id="visibilityAll">Все</button><button id="visibilityHidden">Скрытые</button></div>
+  <button id="visibilityBack" hidden></button>
+  <div id="visibilityStatus" role="status"></div>
+  <div id="visibilityList"></div>
+  <p>Скрытые папки и их содержимое исчезают из каталога и поиска. Файлы и результаты обработки сохраняются.</p>
 </dialog>
 <dialog id="dashboard">
   <div class="row"><h2>Администрирование</h2><button data-close data-icon="x" title="Закрыть"></button></div>

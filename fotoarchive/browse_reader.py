@@ -80,13 +80,14 @@ class BrowseViews:
             self.control.state('library_revision') if
             any(command.get('filters', {}).get(k) for k in ('place', 'has_gps', 'geo_bounds')) else None)
 
-    def select(self, command, obsolete):
+    def select(self, command, obsolete, *, filters=None):
         revision = self.current_revision(command)
         if revision != self.revision:
             self.clear()
             self.maps.clear()
             self.revision = revision
-        filters = Filters(**command.get('filters', {}))
+        if filters is None:
+            filters = Filters(**command.get('filters', {}))
         options = dict(command.get('presentation', {}))
         requested_media = filters.media_kind
         # Photos and videos share one frozen membership/order and one grouping.

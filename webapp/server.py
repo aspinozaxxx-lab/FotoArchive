@@ -21,7 +21,7 @@ from argon2 import PasswordHasher
 from argon2.exceptions import VerificationError
 
 from fotoarchive.config import Settings
-from . import CONFIG, RUNTIME
+from . import CONFIG, RUNTIME, visibility
 from .library import Library, Files, save_selection, string
 from . import download, people, phone, mobile, imports as incoming
 from .accounts import Accounts, username
@@ -237,6 +237,7 @@ def create_app(account,cfg, *, edge=None):
         if user.archive_id not in stores:
             if user.owner:
                 box = phone.PhoneInbox(cfg.data_dir / 'phone-inbox')
+                reader.inbox = ranked.inbox = tree.inbox = box
             else:
                 box = phone.PhoneInbox(accounts.folder(user), archive_id=user.archive_id,
                                        check_root=partial(accounts.folder, user))
@@ -288,7 +289,7 @@ def create_app(account,cfg, *, edge=None):
                     edge.authorize(request, user)
                 if request.path not in ('/api/me','/api/password','/api/logout','/api/users','/api/mobile/pair'):
                     if not user.owner:
-                        if not (request.path in ('/api/navigation','/api/status','/api/counts','/api/page','/api/phone')
+                        if not (request.path in ('/api/navigation','/api/status','/api/counts','/api/page','/api/phone','/api/folders')
                                 or request.path.startswith(('/api/phone/','/media/','/map/'))):
                             raise web.HTTPNotFound()
                         accounts.folder(user)
@@ -372,6 +373,10 @@ def create_app(account,cfg, *, edge=None):
                 fn = partial(inbox.catalog_page,reader,data)
             else:
                 fn = partial(reader.page, data)
+        elif action=='folders':
+            pool = navigation
+            change = await body(request) if request.method=='POST' else None
+            fn = partial(visibility.folders, inbox, tree if owner else None, change)
         elif action=='person':
             pool = navigation
             pid = string(await body(request),'id',64)
@@ -394,7 +399,7 @@ def create_app(account,cfg, *, edge=None):
             pool = navigation
             fn = partial(incoming.status, inbox, tree if owner else None, archive=True)
         elif action=='collect':
-            fn = partial(save_selection,cfg,await body(request))
+            fn = partial(save_selection,cfg,await body(request),inbox)
         else:
             raise web.HTTPNotFound()
         result = await loop.run_in_executor(pool,fn)
@@ -406,7 +411,7 @@ def create_app(account,cfg, *, edge=None):
         loop = asyncio.get_running_loop()
         async with transfers:
             cid,mode = request.match_info['cid'],request.match_info['mode']
-            title,assets = await loop.run_in_executor(exports,download.members,cfg,cid,mode)
+            title,assets = await loop.run_in_executor(exports,download.members,cfg,cid,mode,request['inbox'])
             response = web.StreamResponse(headers={'Content-Type':'application/zip',
                     'Content-Disposition':"attachment; filename*=UTF-8''"+quote(title)})
             await response.prepare(request)
@@ -618,8 +623,8 @@ def create_app(account,cfg, *, edge=None):
     app.router.add_post('/api/phone/begin',transfer)
     app.router.add_post('/api/phone/finish',transfer)
     app.router.add_put(r'/api/phone/chunk/{uid:[a-f0-9]{64}}/{role:main|motion}',transfer)
-    app.router.add_get('/api/{name:me|status|navigation}',api)
-    app.router.add_post('/api/{name:page|collect|counts|person|save-person|suggestions}',api)
+    app.router.add_get('/api/{name:me|status|navigation|folders}',api)
+    app.router.add_post('/api/{name:page|collect|counts|person|save-person|suggestions|folders}',api)
     app.router.add_get(r'/media/{kind:tiny|thumb|preview|details|original|video|live|hover}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
     app.router.add_get(r'/portrait/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
     app.router.add_get(r'/face-frame/{face:[A-Za-z0-9:_-]{1,128}}',portrait)

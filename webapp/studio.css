@@ -148,6 +148,20 @@ dialog{max-height:92dvh;overflow:auto}dialog::backdrop{background:#0506119e;back
 .row{justify-content:space-between}
 .row>label{flex:1}
 #numbers p{display:flex;justify-content:space-between;margin:9px 0}
+dialog#visibility:not(#viewer){width:min(540px,95vw);padding:19px;gap:11px}
+#visibility .seg button{flex:1;padding:7px}
+#visibility p,#visibilityStatus,#visibilityList small{color:var(--dim);font-size:12px}
+#visibilityStatus:empty{display:none}
+#visibilityBack{justify-content:flex-start;overflow-wrap:anywhere;color:var(--accent)}
+#visibilityList{height:min(48dvh,520px);overflow-y:auto;overscroll-behavior:contain}
+#visibilityList .row{border-bottom:1px solid var(--edge);gap:3px;min-height:44px}
+#visibilityList .branch{flex:1;justify-content:flex-start;text-align:left;padding:9px 6px}
+#visibilityList .branch:disabled{opacity:1;background:none}
+#visibilityList .branch span{flex:1;overflow-wrap:anywhere}
+#visibilityList .branch small{display:block;font-variant-numeric:tabular-nums}
+#visibilityList .branch b{width:8px;font-size:17px}
+#visibilityList button:last-child,#visibilityList .branch svg{color:var(--accent)}
+#visibilityList .excluded,#visibilityList .excluded button:last-child,#visibilityList .excluded .branch svg{color:var(--dim)}
 #dashboard{width:min(880px,96vw);padding:17px;font-size:13px;font-variant-numeric:tabular-nums}
 #activity,#archives{display:grid;gap:10px;margin-top:12px}
 #activity{grid-template-columns:repeat(auto-fit,minmax(112px,1fr));color:var(--dim)}

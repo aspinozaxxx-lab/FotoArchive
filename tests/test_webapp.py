@@ -57,6 +57,8 @@ def test_map_includes_manual_coordinates_combines_filters_and_releases(catalog):
             assert app.page(dict(**area,date_from='2004-01-01',stacks=stacks))['files']==1
             assert app.page(dict(geo_bounds='-12,5,0,9',stacks=stacks))['files']==0
             assert app.page(dict(stacks=stacks))['files']==10
+            visible=app.page(dict(**area,stacks=stacks),frozenset(['2003']))
+            assert visible['files']==1 and sum(p['count'] for p in visible['points'])==1
         for bad in ['na','-184,-4,40,56','75,56,40,57','-40,-60,1,nan','12,13,14']:
             with pytest.raises(ValueError):
                 app.page(dict(geo_bounds=bad))
@@ -159,6 +161,43 @@ def test_web_portable_snapshot_search_and_saved_views(catalog,monkeypatch):
         cid=save_selection(catalog.cfg,dict(name='Альбом',items=[[2,1]]))['collection_id']
         assert app.page(dict(collection_id=cid))['files']==1
         assert [x['id'] for x in index.candidates(vector,'',Filters(collection_id=cid))]==[2]
+        hidden = frozenset(['2003'])
+        assert app.page(dict(collection_id=cid),hidden)['files']==0
+        assert app.page(dict(collection_id=cid))['files']==1
+        assert [x['id'] for x in app.page(dict(similar=1),hidden)['items']]==[9]
+        assert index.candidates(vector,'собака',app.filtered({},hidden))[0]['id']==9
+        assert [x['id'] for x in app.page(dict(similar=1))['items']]==[9,3,2]
+
+
+def test_hidden_tree_keeps_stacks_and_reuses_catalogue_after_restart(catalog):
+    from webapp.phone import PhoneInbox
+    from webapp.visibility import folders
+    box = PhoneInbox(catalog.cfg.data_dir/'phone-inbox')
+    with closing(Library(catalog.cfg)) as app:
+        app.inbox = box
+        from webapp.download import members
+        album = save_selection(catalog.cfg,dict(name='Подборка',items=[[1,1],[9,1]]))['collection_id']
+        original = app.page({})
+        listing = folders(box,app)
+        assert listing['hidden']==[] and dict(listing['folders'])['2004']==2
+        for path in ('2004/sub/web','2004','2004'):
+            folders(box,app,dict(folder=path,hidden=True))
+        assert app.page({})['files']==8 and app.page(dict(folder='2004'))['total']==0
+        assert app.navigation()['folders']==[['2003',8]]
+        assert app.navigation()['collections'][0]['total']==1
+        assert members(catalog.cfg,album,'original',box)[1]==[(1,1)]
+    with closing(Library(catalog.cfg)) as app:
+        app.inbox = PhoneInbox(box.root)
+        assert app.page({})['files']==8
+        assert folders(box,app,dict(folder='2004',hidden=False))['hidden']==['2004/sub/web']
+        restored = app.page(dict(folder='2004',include_phone=True))
+        assert restored['files']==restored['items'][0]['stack_count']==1
+        assert restored['items'][0]['folder']=='2004/sub'
+        folders(box,app,dict(folder='2004/sub/web',hidden=False))
+        assert app.page({})==original
+        assert folders(box,app)==listing
+        assert app.navigation()['collections'][0]['total']==2
+        assert members(catalog.cfg,album,'original',box)[1]==[(1,1),(9,1)]
 
 
 def test_collection_zip_streams_duplicate_names_video_and_failures(catalog):
@@ -334,13 +373,14 @@ def test_https_auth_boundaries(catalog,tmp_path):
                 assert 'id="theme"' not in markup and 'id="logout"' in markup
                 assert 'id="layout"' in markup and 'id="zoom"' in markup
                 assert (await get('/',Host='attacker.test')).status==403
-                for route in ['api/me','api/navigation','api/status','media/thumb/1/1','media/details/1/1',
+                for route in ['api/me','api/navigation','api/status','api/folders','media/thumb/1/1','media/details/1/1',
                               'media/preview/1/1','media/original/1/1','media/video/7/1',
                               'media/hover/7/1','portrait/1','face-frame/1','map/tiles/0/0/0.mvt',
                               'download/'+'f'*32+'/original.zip']:
                     assert (await get('/'+route)).status==401
                 assert (await post('login',auth,'https://attacker.test')).status==403
                 assert (await post('counts',{})).status==401
+                assert (await post('folders',{})).status==401
                 assert (await post('save-person',{})).status==401
                 assert (await post('suggestions',{})).status==401
                 assert (await post('login',auth|dict(user='bogus'))).status==401
@@ -357,6 +397,15 @@ def test_https_auth_boundaries(catalog,tmp_path):
                 nav = await (await get('/api/navigation')).json()
                 assert nav['bounds']==['2003-05-01','2004-05-01']
                 assert sum(n for _,n in nav['folders'])==10
+                rule = dict(folder='2003',hidden=True)
+                for bad in [dict(rule,hidden=1),dict(rule,folder='../'),dict(rule,archive='another')]:
+                    assert (await post('folders',bad)).status==400
+                assert (await post('folders',rule,'https://attacker.test')).status==403
+                assert (await (await post('folders',rule)).json())=={'hidden':['2003']}
+                assert (await (await post('page',{'include_phone':True,'hidden':[]})).json())['files']==2
+                assert (await (await get('/api/navigation')).json())['bounds']==['2004-05-01','2004-05-01']
+                assert (await (await get('/api/folders')).json())['hidden']==['2003']
+                assert (await (await post('folders',dict(rule,hidden=False))).json())=={'hidden':[]}
                 args = dict(folder='2004',date_from='2004-05-01',date_to='2004-05-01')
                 matches = await (await post('counts',args)).json()
                 assert matches['folders']==[['2004/sub',1],['2004/sub/web',1]]

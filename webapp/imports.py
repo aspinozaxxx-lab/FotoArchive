@@ -4,6 +4,7 @@ from contextlib import closing
 
 from .library import filters
 from .phone import CAPTURE
+from . import visibility
 
 
 def status(inbox, library, *, archive=False):
@@ -51,8 +52,9 @@ def navigation(inbox, library, data=None):
     flt = filters(data)
     if flt.date_from and flt.date_to and flt.date_from > flt.date_to:
         raise ValueError('date range')
+    hidden = visibility.snapshot(inbox)
     if library:
-        result = library.navigation() if full else library.counts(data)
+        result = library.navigation(hidden) if full else library.counts(data,hidden)
     else:
         result = dict(folders=[], dates=[], media={})
         if full:
@@ -70,8 +72,9 @@ def navigation(inbox, library, data=None):
             args.append(value)
     with closing(inbox._open()) as db:
         db.execute('BEGIN')
+        visible = visibility.import_clause(db,hidden)
         sql = f"""SELECT json_extract(item,'$.folder'),json_extract(item,'$.media_kind'),
-                  substr({CAPTURE},1,10),count(*) FROM imports WHERE {' AND '.join(where)}
+                  substr({CAPTURE},1,10),count(*) FROM imports WHERE {' AND '.join(where)}{visible}
                   GROUP BY 1,2,3"""
         for folder, kind, day, count in db.execute(sql, args):
             in_folder = not parent or folder == parent or folder.startswith(parent+'/')
@@ -89,10 +92,10 @@ def navigation(inbox, library, data=None):
                 folders[folder] += count
         if full:
             for field, key in [('camera','cameras'), ('extension','formats')]:
-                rows = db.execute(f"SELECT DISTINCT json_extract(item,'$.{field}') FROM imports WHERE item IS NOT NULL")
+                rows = db.execute(f"SELECT DISTINCT json_extract(item,'$.{field}') FROM imports WHERE item IS NOT NULL"+visible)
                 result[key] = sorted(set(result[key]) | {r[0] for r in rows if r[0]})
             bounds = db.execute(f"""SELECT min(nullif(substr({CAPTURE},1,10),'')),
-                max(nullif(substr({CAPTURE},1,10),'')) FROM imports WHERE item IS NOT NULL""").fetchone()
+                max(nullif(substr({CAPTURE},1,10),'')) FROM imports WHERE item IS NOT NULL"""+visible).fetchone()
             days = [d for d in [*result['bounds'], *bounds] if d]
             if days:
                 result['bounds'] = [min(days), max(days)]

@@ -98,6 +98,7 @@ class Scanner:
         self.cfg = cfg
         self.snapshot = None
         self.stopping = False
+        self.failed = set()
 
     def scan(self, box, owner, stable_seconds=45):
         if not box.media:
@@ -105,7 +106,11 @@ class Scanner:
         with closing(box._open()) as db:
             if not enabled(db,'disk'):
                 return
-            known = {path:(size,mtime) for path,size,mtime in db.execute('SELECT path,size,mtime FROM disk_files')}
+            # Retry a previous decoder failure once after a service update.
+            # Ready originals and completed analysis are never resubmitted.
+            known = {path:(size,mtime) for path,size,mtime,error in
+                     db.execute('SELECT path,size,mtime,error FROM disk_files')
+                     if not error or (box.root,path,size,mtime) in self.failed}
         if owner and self.snapshot is None:
             with closing(Catalog.open_reader(self.cfg)) as catalog:
                 # Also exclude tombstones. An earlier desktop removal must
@@ -158,8 +163,11 @@ class Scanner:
                     except FileNotFoundError:
                         continue
                     except Exception:
+                        self.failed.add((box.root,rel,st.st_size,st.st_mtime_ns))
                         with closing(box._open()) as db:
-                            db.execute('INSERT OR IGNORE INTO disk_files VALUES(?,?,?,NULL,1)',
+                            db.execute('''INSERT INTO disk_files VALUES(?,?,?,NULL,1)
+                                          ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime
+                                          WHERE disk_files.error=1''',
                                        (rel,st.st_size,st.st_mtime_ns))
                 # A matching name is insufficient to identify a Live pair.
                 motions = {m['live_content_id']:p for p,m in files

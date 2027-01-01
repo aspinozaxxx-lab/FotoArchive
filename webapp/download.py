@@ -9,6 +9,7 @@ from fotoarchive.catalog import Catalog
 from fotoarchive.config import SUPPORTED
 from fotoarchive.export import jpeg
 from .library import lookup, safe_file
+from . import visibility
 
 BLOCK = 1024*1024
 
@@ -34,7 +35,7 @@ def filename(value):
     return re.sub(r'[<>:"/\\|?*\x00-\x1f]', '_',value).strip(' .') or 'FotoArchive'
 
 
-def members(cfg,cid,mode):
+def members(cfg,cid,mode,inbox=None):
     if mode not in ('original','jpeg'):
         raise ValueError('mode')
     with closing(Catalog.open_reader(cfg)) as cat:
@@ -43,10 +44,11 @@ def members(cfg,cid,mode):
         if not row:
             raise FileNotFoundError
         # Snapshot IDs and versions only. No long read transaction during transfer.
-        assets = [tuple(r) for r in db.execute('''SELECT a.id,a.version FROM collection_items i
+        hidden = visibility.snapshot(inbox)
+        assets = [(aid,version) for aid,version,folder in db.execute('''SELECT a.id,a.version,a.folder FROM collection_items i
                  JOIN assets a ON a.id=i.asset_id LEFT JOIN trash t ON t.asset_id=a.id
                  WHERE i.collection_id=? AND a.present=1 AND a.metadata_ready=1 AND t.asset_id IS NULL
-                 ORDER BY i.rowid''',(cid,))]
+                 ORDER BY i.rowid''',(cid,)) if hidden.isdisjoint(visibility.ancestors(folder))]
         if not assets:
             raise FileNotFoundError
         return filename(row['name'])+'.zip', assets

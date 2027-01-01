@@ -176,6 +176,19 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
             assert (await member.call('/api/phone/begin', b))['complete']
             assert (await owner.call('/api/page',{'include_phone':True}))['total']==1
             await send(other, b, photo)
+            rule = dict(folder='С диска/Карта',hidden=True)
+            assert (await member.call('/api/folders',rule))['hidden']==[rule['folder']]
+            assert (await member.call('/api/navigation'))['folders']==[]
+            assert (await member.call('/api/navigation'))['formats']==[]
+            assert (await member.call('/api/page',{'q':'ПУТИ'}))['total']==0
+            assert (await member.call('/api/counts',{}))['media']=={}
+            assert (await member.call('/api/phone/check',{'items':[b]}))['results']==['inbox']
+            assert (await member.call('/api/status'))['original_bytes']==len(photo)
+            assert (await other.call('/api/folders'))['hidden']==[]
+            assert (await other.call('/api/page',{'q':'ПУТИ'}))['total']==1
+            assert (await member.call('/api/folders',dict(rule,hidden=False)))['hidden']==[]
+            assert (await member.call('/api/page',{}))['items'][0]['id']==bid
+            assert (await member.call(f'/media/thumb/{bid}/1'))
             await member.login('owner', pw)
             await member.call('/api/phone/begin',b,401,me['session'])
             await member.call(path+'?session='+me['session'],status=401)

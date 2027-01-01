@@ -18,6 +18,7 @@ import tempfile
 from threading import Lock
 import time
 from fotoarchive.config import VIDEO_FORMATS
+from . import visibility
 
 from .library import CARD, SORTS, detail_coordinates, filters, number, project, safe_file, string
 
@@ -244,6 +245,7 @@ class PhoneInbox:
                     with closing(self._connect()) as db:
                         db.executescript('''
                             PRAGMA journal_mode=WAL;
+                            CREATE TABLE IF NOT EXISTS hidden_folders(path TEXT NOT NULL PRIMARY KEY);
                             CREATE TABLE IF NOT EXISTS imports(
                                 id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE,
                                 spec TEXT NOT NULL, updated INTEGER NOT NULL, item TEXT);
@@ -567,6 +569,7 @@ class PhoneInbox:
 
     def catalog_page(self, library, data):
         """Merge two read-only views. Keep the desktop snapshot and search index untouched."""
+        hidden = visibility.snapshot(self)
         if library is None:
             filters(data)
             base = dict(items=[], files=0, total=0, more=False, offset=number(data.get('offset',0),0,10000000))
@@ -574,7 +577,7 @@ class PhoneInbox:
             if (data.get('sort') or 'newest') not in (*SORTS, 'relevance'):
                 raise ValueError('sort')
         else:
-            base = library.page(data)
+            base = library.page(data,hidden)
         if (library is not None and data.get('q')) or any(data.get(k) for k in ('people', 'examples', 'similar', 'collection_id',
                                      'place', 'geo_bounds', 'has_gps', 'rejected')):
             return base
@@ -609,6 +612,7 @@ class PhoneInbox:
         with closing(self._open()) as db:
             db.create_function('fold', 1, str.casefold)
             db.execute('BEGIN')
+            where += visibility.import_clause(db, hidden)
             count = db.execute(f'SELECT count(*) FROM imports WHERE {where}', params).fetchone()[0]
             if not count:
                 return base | {'phone_total': 0}
@@ -622,7 +626,7 @@ class PhoneInbox:
                     return []
                 if start == offset and amount <= limit:
                     return base['items'][:amount]
-                return library.page(dict(data, offset=start, limit=amount))['items']
+                return library.page(dict(data, offset=start, limit=amount),hidden)['items']
 
             def earlier(a, b):
                 if sort == 'added':

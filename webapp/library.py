@@ -15,6 +15,7 @@ from fotoarchive.catalog import Catalog, Filters
 from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
 from fotoarchive.navigation import navigation_counts
 from fotoarchive.search_session import SearchSession
+from . import visibility
 
 CARD = ('id','version','filename','folder','captured_at','media_kind','extension','width','height',
         'duration_ms','timestamp_ms','stack_count','stack_key','stack_expanded','live_id','live_version')
@@ -175,7 +176,7 @@ class Files:
             return safe_file(PreviewCache(cache,self.cfg.preview_budget).get(row),cache,{'.jpg'})
 
 
-def save_selection(cfg,data):
+def save_selection(cfg,data,inbox=None):
     name = string(data,'name',120)
     cid = string(data,'id',64)
     selected = data.get('items')
@@ -192,7 +193,8 @@ def save_selection(cfg,data):
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA foreign_keys=ON')
         result = collections_store.edit(db,'add' if cid else 'create',cid,name,ids)
-        return result | dict(collections=collections_store.summary(db)['collections'])
+        excluded = visibility.exclusions(db,visibility.snapshot(inbox))
+        return result | dict(collections=collections_store.summary(db,excluded=excluded)['collections'])
 
 
 class Library:
@@ -202,6 +204,7 @@ class Library:
         self.views = self.encoder = self.index = None
         self.searches = OrderedDict()
         self.facets = None
+        self.inbox = None
 
     def open(self):
         if self.views is None:
@@ -237,27 +240,36 @@ class Library:
             candidate.text('фотография')
             self.encoder = candidate
 
-    def counts(self,data):
-        flt = filters(data)
+    def filtered(self,data,hidden=None):
+        if hidden is None:
+            hidden = visibility.snapshot(self.inbox)
+        return visibility.filtered(self.open(), filters(data), hidden)
+
+    def counts(self,data,hidden=None):
+        flt = self.filtered(data,hidden)
         if flt.date_from and flt.date_to and flt.date_from>flt.date_to:
             raise ValueError('date range')
         counts = navigation_counts(self.open(),flt)
         counts['folders'] = [[r['folder'],r['count']] for r in counts['folders']]
         return counts
 
-    def navigation(self):
+    def navigation(self,hidden=None):
         cat = self.open()
         db = cat.db
-        rev = cat.state('browse_revision')
+        if hidden is None:
+            hidden = visibility.snapshot(self.inbox)
+        rev = cat.state('browse_revision'), hidden
         if self.facets is None or self.facets[0]!=rev or monotonic()-self.facets[1]>300:
-            where = ' FROM assets WHERE present=1 AND metadata_ready=1 '
-            bounds = list(db.execute('SELECT min(substr(captured_at,1,10)),max(substr(captured_at,1,10))'+where).fetchone())
-            cameras = [r[0] for r in db.execute('SELECT DISTINCT camera'+where+'ORDER BY camera') if r[0]]
-            formats = [r[0] for r in db.execute('SELECT DISTINCT extension'+where+'ORDER BY extension') if r[0]]
+            sql, params = self.filtered({},hidden).expression()
+            where = ' FROM assets WHERE '+sql+' '
+            bounds = list(db.execute('SELECT min(substr(captured_at,1,10)),max(substr(captured_at,1,10))'+where,params).fetchone())
+            cameras = [r[0] for r in db.execute('SELECT DISTINCT camera'+where+'ORDER BY camera',params) if r[0]]
+            formats = [r[0] for r in db.execute('SELECT DISTINCT extension'+where+'ORDER BY extension',params) if r[0]]
             self.facets = rev,monotonic(),dict(bounds=bounds,cameras=cameras,formats=formats)
         people = [dict(r) for r in db.execute('SELECT id,name FROM people ORDER BY name')]
-        return self.facets[2] | self.counts({}) | dict(people=people,collections=collections_store.summary(db)['collections'],
-                                     status=self.status())
+        excluded = getattr(self.filtered({},hidden),'excluded',())
+        albums = collections_store.summary(db,excluded=excluded)['collections']
+        return self.facets[2] | self.counts({},hidden) | dict(people=people,collections=albums,status=self.status())
 
     def search_index(self):
         if os.environ.get('FOTOARCHIVE_SEARCH')=='portable':
@@ -275,7 +287,7 @@ class Library:
 
     def suggestions(self,data):
         from .people import suggestions
-        return suggestions(self.search_index(),filters(data),data)
+        return suggestions(self.search_index(),self.filtered(data),data)
 
     def ranked(self,flt,query,similar,people,mode,offset,examples=(),rejected=(),sort='newest'):
         cat = self.open()
@@ -323,9 +335,9 @@ class Library:
             self.searches.popitem(last=False)[1].catalog.close()
         return session
 
-    def page(self,data):
+    def page(self,data,hidden=None):
         self.open()
-        flt = filters(data)
+        flt = self.filtered(data,hidden)
         offset = number(data.get('offset',0),0,10000000)
         limit = number(data.get('limit',72),1,160)
         q = string(data,'q',360)
@@ -346,7 +358,7 @@ class Library:
             opts = dict(stacks=data.get('stacks',True) is True,visual=True,seconds=5,versions=True,
                         sort=sort,expanded=strings(data,'expanded',512))
             cmd = dict(id=1,filters=vars(flt),presentation=opts)
-            _,sess,_ = self.views.select(cmd,lambda:False)
+            _,sess,_ = self.views.select(cmd,lambda:False,filters=flt)
         p = sess.page(offset=offset,limit=limit,expand=True)
         result = dict(items=[project(a,CARD) for a in p['items']],total=p['page_total'],
                     files=sess.total if sess.mode=='browse' else p['page_total'],

@@ -321,7 +321,7 @@ def test_readable_file_with_bad_tags_and_photokit_date(inbox, monkeypatch):
 
 def test_phone_and_catalog_have_stable_mixed_pages(inbox):
     class Archive:
-        def page(self, data):
+        def page(self, data, hidden=None):
             ordered = list(range(1, 21))
             if data['sort'] in ('newest', 'added'):
                 ordered.reverse()
@@ -434,6 +434,61 @@ def test_vault_files_index_in_place_and_reconcile(tmp_path,catalog,monkeypatch):
     original.symlink_to(foreign)
     with pytest.raises(FileNotFoundError):
         box.get('original',aid+2,1)
+
+
+def test_hidden_disk_folder_keeps_jobs_and_retries_only_old_errors(tmp_path,catalog,monkeypatch):
+    from webapp import disk, visibility
+    from contextlib import closing
+    monkeypatch.setattr(phone,'RESERVE',0)
+    root = tmp_path/'vault'
+    root.mkdir()
+    (root/'.fotoarchive-vault').touch()
+    box = phone.PhoneInbox(root/'archive',archive_id='test')
+    box.root.mkdir()
+    box.create_private()
+    name = "2020_100%'"
+    folder = box.media/name
+    folder.mkdir()
+    (folder/'photo.jpg').write_bytes(photo())
+    scanner = disk.Scanner(catalog.cfg)
+    scanner.scan(box,False,0)
+    aid = box.catalog_page(None,{})['items'][0]['id']
+    assert box.render_next()
+    thumbnail = box.get('thumb',aid,1)
+    saved = thumbnail.stat().st_mtime_ns
+    with closing(box._open()) as db:
+        db.execute("""INSERT INTO analysis(stage,asset,version,model,state,value)
+                   VALUES('embedding',?,1,'test','done',x'01')""",(aid,))
+    rule = dict(folder='С диска/'+name,hidden=True)
+    visibility.folders(box,None,rule)
+    (folder/'new').mkdir()
+    (folder/'new'/'photo.jpg').write_bytes(photo())
+    sibling = box.media/(name+'1')
+    sibling.mkdir()
+    (sibling/'other.jpg').write_bytes(photo())
+    with monkeypatch.context() as patch:
+        inspect = disk.inspect
+        def selective(box, rel, st):
+            if '/new/' in rel:
+                raise ValueError('older decoder')
+            return inspect(box,rel,st)
+        patch.setattr(disk,'inspect',selective)
+        scanner.scan(box,False,0)
+    assert box.render_next() and not box.render_next()
+    scanner.scan(box,False,0)
+    assert not box.render_next()
+    disk.Scanner(catalog.cfg).scan(box,False,0)
+    assert box.render_next() and not box.render_next()
+    assert [a['filename'] for a in box.catalog_page(None,{})['items']]==['other.jpg']
+    assert box.catalog_page(None,dict(q='photo'))['total']==0
+    assert dict(visibility.folders(box,None)['folders'])[rule['folder']]==2
+    visibility.folders(box,None,dict(rule,hidden=False))
+    assert box.catalog_page(None,dict(q='photo'))['total']==2
+    assert box.get('thumb',aid,1).stat().st_mtime_ns==saved
+    with closing(box._open()) as db:
+        assert db.execute('SELECT state, value FROM analysis WHERE asset=?',(aid,)).fetchone()[:]==('done',b'\x01')
+        assert db.execute('SELECT sum(error) FROM disk_files').fetchone()[0]==0
+    assert not box.render_next()
 
 
 def test_vault_owner_keeps_snapshot_and_archive_separate(catalog,monkeypatch):
