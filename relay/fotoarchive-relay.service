@@ -1,0 +1,38 @@
+[Unit]
+Description=FotoArchive mobile TLS rendezvous
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+DynamicUser=yes
+User=fotoarchive-relay
+WorkingDirectory=/opt/fotoarchive-relay
+LoadCredential=routes.json:/etc/fotoarchive-relay/routes.json
+LoadCredential=server.pem:/etc/fotoarchive-relay/server.pem
+LoadCredential=key.pem:/etc/fotoarchive-relay/key.pem
+ExecStart=/usr/bin/python3 -EsB /opt/fotoarchive-relay/broker.py %d
+Restart=on-failure
+RestartSec=5s
+TimeoutStopSec=15s
+NoNewPrivileges=true
+PrivateDevices=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+RestrictAddressFamilies=AF_INET AF_UNIX
+CapabilityBoundingSet=
+SocketBindDeny=any
+SocketBindAllow=ipv4:tcp:9443
+MemoryMax=160M
+TasksMax=16
+LimitNOFILE=512
+LimitCORE=0
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

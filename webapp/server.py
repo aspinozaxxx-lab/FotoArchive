@@ -23,7 +23,7 @@ from argon2.exceptions import VerificationError
 from fotoarchive.config import Settings
 from . import CONFIG, RUNTIME
 from .library import Library, Files, save_selection, string
-from . import download, people, phone, imports as incoming
+from . import download, people, phone, mobile, imports as incoming
 from .accounts import Accounts, username
 from .maps import Maps
 from .reconcile import Reconciler
@@ -130,6 +130,8 @@ class Sessions:
         except ValueError:
             raise web.HTTPUnauthorized()
         user = self.accounts.users.get(name.casefold())
+        if edge := request.get('mobile'):
+            edge.authorize(request, user)
         if not await self.verify(request, user, data.get('password')):
             raise web.HTTPUnauthorized()
         return self.issue(request, user)
@@ -201,7 +203,7 @@ def tiny_image(source, asset_id, version):
         return target.getvalue()
 
 
-def create_app(account,cfg):
+def create_app(account,cfg, *, edge=None):
     accounts = Accounts(cfg, account)
     sessions = Sessions(account, accounts=accounts)
     lan = ip_network(account['network'])
@@ -252,6 +254,10 @@ def create_app(account,cfg):
 
     @web.middleware
     async def gate(request,handler):
+        if edge and edge.on_tunnel(request):
+            if not mobile.allowed(request.method, request.path):
+                raise web.HTTPNotFound()
+            request['mobile'] = edge
         peer = ip_address(request.remote)
         allowed = peer.is_loopback or peer in lan or any(peer in net for net in additional)
         if not request.secure or not allowed or request.host.lower() not in hosts:
@@ -267,7 +273,9 @@ def create_app(account,cfg):
             if request.path not in public and request.path != '/api/login':
                 sessions.authenticate(request)
                 user = request['account']
-                if request.path not in ('/api/me','/api/password','/api/logout','/api/users'):
+                if request.get('mobile'):
+                    edge.authorize(request, user)
+                if request.path not in ('/api/me','/api/password','/api/logout','/api/users','/api/mobile/pair'):
                     if not user.owner:
                         if not (request.path in ('/api/navigation','/api/status','/api/counts','/api/page','/api/phone')
                                 or request.path.startswith(('/api/phone/','/media/','/map/'))):
@@ -302,6 +310,11 @@ def create_app(account,cfg):
 
     async def static(request):
         return web.FileResponse(STATIC/public[request.path])
+
+    async def pair(request):
+        if not edge or request.get('mobile'):
+            raise web.HTTPNotFound()
+        return web.json_response(edge.pairing(request['account']))
 
     async def api(request):
         action = request.match_info['name']
@@ -502,6 +515,7 @@ def create_app(account,cfg):
     for route in public:
         app.router.add_get(route,static)
     app.router.add_post('/api/login',sessions.login)
+    app.router.add_post('/api/mobile/pair',pair)
     app.router.add_post('/api/password',sessions.edit)
     app.router.add_post('/api/users',sessions.edit)
     app.router.add_post('/api/logout',sessions.logout)
@@ -529,7 +543,8 @@ def context(folder):
 
 async def listen(account,cfg):
     """Wait for a local, access-controlled stop signal, never an HTTP command."""
-    app = create_app(account,cfg)
+    edge = mobile.load(CONFIG)
+    app = create_app(account,cfg,edge=edge)
     runner = web.AppRunner(app,access_log=None,handler_cancellation=True,keepalive_timeout=20)
     await runner.setup()
     pid = RUNTIME/'server.pid'
@@ -542,6 +557,8 @@ async def listen(account,cfg):
         bind = os.environ.get('FOTOARCHIVE_BIND')
         for host in ([bind] if bind else ('127.0.0.1',account['host'])):
             await web.TCPSite(runner,host,PORT,ssl_context=tls).start()
+        if edge:
+            await edge.start(runner, tls)
         stop_file.unlink(missing_ok=True)
         pid.write_text(str(os.getpid()),'ascii')
         while not stop_file.exists() and not stop.is_set():
@@ -550,6 +567,8 @@ async def listen(account,cfg):
             except TimeoutError:
                 pass
     finally:
+        if edge:
+            await edge.close()
         await runner.cleanup()
         if pid.exists() and pid.read_text('ascii')==str(os.getpid()):
             pid.unlink(missing_ok=True)
