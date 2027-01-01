@@ -18,7 +18,7 @@ import tempfile
 from threading import Lock
 import time
 
-from .library import CARD, detail_coordinates, number, project, safe_file, string
+from .library import CARD, SORTS, detail_coordinates, filters, number, project, safe_file, string
 
 BASE = 10**12
 CHUNK = 4 * 1024**2
@@ -93,7 +93,15 @@ def manifest(data):
     captured = string(data, 'captured_at', 40) if data.get('captured_at') else ''
     if captured:
         captured = datetime.fromisoformat(captured).isoformat(timespec='seconds')
-    return uid, dict(parts=parts, captured_at=captured)
+    spec = dict(parts=parts, captured_at=captured)
+    if 'directory' in data:
+        # This is display metadata. No client-supplied path ever reaches the filesystem.
+        directory = string(data, 'directory', 990)
+        if ('\\' in directory or any(not part.strip() or part in ('.', '..') or ':' in part
+                                     for part in directory.split('/'))):
+            raise ValueError('directory')
+        spec['directory'] = directory
+    return uid, spec
 
 
 def check_space(folder, amount):
@@ -168,8 +176,9 @@ def inspect_resource(path):
 
 
 class PhoneInbox:
-    def __init__(self, root):
+    def __init__(self, root, *, check_root=None):
         self.root = Path(root)
+        self.check_root = check_root
         self.database = self.root / 'imports.sqlite3'
         self.writer = Lock()
         self.render_lock = Lock()
@@ -178,6 +187,9 @@ class PhoneInbox:
         self.video_locks = [Lock() for _ in range(8)]
 
     def _open(self):
+        if self.check_root:
+            if self.check_root() != self.root or self.database.is_symlink():
+                raise FileNotFoundError
         if not self.initialized:
             with self.init_lock:
                 if not self.initialized:
@@ -206,7 +218,10 @@ class PhoneInbox:
         return db
 
     def _folder(self, uid, ready):
-        return self.root / ('originals' if ready else 'partial') / uid[:2] / uid
+        folder = self.root / ('originals' if ready else 'partial') / uid[:2] / uid
+        if self.check_root and folder.resolve() != folder:
+            raise FileNotFoundError
+        return folder
 
     @staticmethod
     def _lookup(db, uid):
@@ -382,7 +397,8 @@ class PhoneInbox:
         if corrected := meta.get('corrected_suffix'):
             filename = Path(filename).stem[:250 - len(corrected)] + corrected
             ext = corrected
-        item = dict(id=aid, version=1, folder='С iPhone', filename=filename,
+        folder = 'С диска/' + spec['directory'] if 'directory' in spec else 'С iPhone'
+        item = dict(id=aid, version=1, folder=folder, filename=filename,
                     extension=ext, media_kind='video' if video else 'photo',
                     width=meta['width'], height=meta['height'], size=main['size'],
                     captured_at=meta.get('captured_at') or spec.get('captured_at') or None,
@@ -447,8 +463,9 @@ class PhoneInbox:
         number(limit, 1, 200)
         with closing(self._open()) as db:
             db.execute('BEGIN')
-            total = db.execute('SELECT count(*) FROM imports WHERE item IS NOT NULL').fetchone()[0]
-            rows = db.execute(f'SELECT item,{CAPTURE} FROM imports WHERE item IS NOT NULL ORDER BY id DESC LIMIT ? OFFSET ?',
+            where = "item IS NOT NULL AND json_extract(spec,'$.directory') IS NULL"
+            total = db.execute(f'SELECT count(*) FROM imports WHERE {where}').fetchone()[0]
+            rows = db.execute(f'SELECT item,{CAPTURE} FROM imports WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?',
                               (limit, offset))
             items = [self._card(r) for r in rows]
         return dict(items=items, total=total, files=total, more=offset + len(items) < total, offset=offset)
@@ -462,8 +479,15 @@ class PhoneInbox:
 
     def catalog_page(self, library, data):
         """Merge two read-only views. Keep the desktop snapshot and search index untouched."""
-        base = library.page(data)
-        if any(data.get(k) for k in ('q', 'people', 'examples', 'similar', 'collection_id', 'folder',
+        if library is None:
+            filters(data)
+            base = dict(items=[], files=0, total=0, more=False, offset=number(data.get('offset',0),0,10000000))
+            number(data.get('limit',72),1,160)
+            if (data.get('sort') or 'newest') not in (*SORTS, 'relevance'):
+                raise ValueError('sort')
+        else:
+            base = library.page(data)
+        if (library is not None and data.get('q')) or any(data.get(k) for k in ('people', 'examples', 'similar', 'collection_id',
                                      'place', 'geo_bounds', 'has_gps', 'rejected')):
             return base
         if not self.database.is_file():
@@ -475,6 +499,12 @@ class PhoneInbox:
                  'name': "json_extract(item,'$.filename') COLLATE NOCASE,id", 'added': 'id DESC'}[sort]
         criteria = ['item IS NOT NULL']
         params = []
+        if folder := string(data,'folder',1024).strip('/'):
+            criteria.append("instr(json_extract(item,'$.folder') || '/',?)=1")
+            params.append(folder + '/')
+        if query := string(data,'q',360):
+            criteria.append("instr(fold(json_extract(item,'$.filename') || ' ' || json_extract(item,'$.folder')),?)>0")
+            params.append(query.casefold())
         for field in ('media_kind', 'extension', 'camera'):
             if data.get(field):
                 criteria.append(f"json_extract(item,'$.{field}')=?")
@@ -489,6 +519,7 @@ class PhoneInbox:
         where = ' AND '.join(criteria)
         offset, limit = base['offset'], data.get('limit', 72)
         with closing(self._open()) as db:
+            db.create_function('fold', 1, str.casefold)
             db.execute('BEGIN')
             count = db.execute(f'SELECT count(*) FROM imports WHERE {where}', params).fetchone()[0]
             if not count:
@@ -586,6 +617,8 @@ class PhoneInbox:
             info = dict(id=asset_id, version=version, mtime_ns=st.st_mtime_ns, size=st.st_size)
             with self.video_locks[asset_id % len(self.video_locks)]:
                 target = self.root / 'live'
+                if self.check_root and target.is_symlink():
+                    raise FileNotFoundError
                 return safe_file(preview(path, info, target, small=kind == 'hover'), target, {'.mp4'})
         raise FileNotFoundError
 

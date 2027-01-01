@@ -3,10 +3,15 @@ const $ = id => document.getElementById(id);
 const all = sel => [...document.querySelectorAll(sel)];
 const narrow = () => matchMedia('(max-width:900px)').matches;
 const fmt = n => Number(n).toLocaleString('ru-RU');
+const plurals = new Intl.PluralRules('ru');
+const quantity = (n,one,few,many) => ({one,few})[plurals.select(n)]||many;
 const stamp = date => date ? date.slice(0,10).split('-').reverse().join('.') : 'Дата неизвестна';
 const clock = ms => Math.floor(ms/60000)+':'+String(Math.floor(ms/1000)%60).padStart(2,'0');
-const media = (a,kind) => '/media/'+kind+'/'+a.id+'/'+a.version;
+let profile=null;
+const scoped = path => path+'?session='+encodeURIComponent(profile.session);
+const media = (a,kind) => scoped('/media/'+kind+'/'+a.id+'/'+a.version);
 const icons = {
+  key:'M14 4A5 5 0 1 1 12 12L4 20H2V16L10 8A5 5 0 0 1 14 4M15 7H16M5 14L8 17',
   face:'M3 9V4H8M16 4H21V9M21 15V20H16M8 20H3V15M9 10V11M15 10V11M9 14Q12 17 15 14',
   panel:'M3 4H21V20H3ZM15 4V20',books:'M4 5V20M8 5V20M12 5V20M16 5L21 20',
   grid:'M3 3H13V13H3ZM16 3H21V8H16ZM16 11H21V21H16ZM3 16H13V21H3Z',
@@ -50,12 +55,13 @@ function notify(msg){
   noticeTimer=setTimeout(()=>$('notice').hidden=true,3600);
 }
 function lock(){
-  if(logged){logged=false;location.replace('/');return}
+  if(profile){logged=false;profile=null;location.replace('/?signin');return}
   $('gate').hidden=false;$('shell').hidden=true;$('user').focus();
 }
 async function request(path,data){
-  const opts={cache:'no-store',credentials:'same-origin'};
-  if(data!==undefined)Object.assign(opts,{method:'POST',headers:{'Content-Type':'application/json','X-FotoArchive':'1'},body:JSON.stringify(data)});
+  const opts={cache:'no-store',credentials:'same-origin',headers:{}};
+  if(profile)opts.headers['X-FotoArchive-Session']=profile.session;
+  if(data!==undefined)Object.assign(opts,{method:'POST',headers:{...opts.headers,'Content-Type':'application/json','X-FotoArchive':'1'},body:JSON.stringify(data)});
   const res=await fetch(path,opts);
   if(!res.ok){
     if(res.status===401&&path!=='/api/login')lock();
@@ -67,8 +73,9 @@ $('gate').onsubmit=async e=>{
   e.preventDefault();const submit=e.currentTarget.querySelector('button');submit.disabled=true;
   $('authError').textContent='';
   try{
-    await request('/api/login',{user:$('user').value,password:$('password').value});
-    unlock();
+    const identity=await request('/api/login',{user:$('user').value,password:$('password').value});
+    history.replaceState(null,'','/');
+    unlock(identity);
   }catch(err){
     $('authError').textContent=err.message==='429'?'Слишком много попыток. Повторите через пять минут.':
       err.message==='401'?'Проверьте имя и пароль.':'Нет соединения с сервером';
@@ -361,7 +368,7 @@ function renderCollections(){
 function exportCollection(record){
   $('exportName').textContent=record.name+' · '+fmt(record.total);
   for(const [id,kind] of [['zipOriginal','original'],['zipJpeg','jpeg']]){
-    $(id).href='/download/'+encodeURIComponent(record.id)+'/'+kind+'.zip';
+    $(id).href=scoped('/download/'+encodeURIComponent(record.id)+'/'+kind+'.zip');
     $(id).onclick=()=>{$('exportBox').close();notify('Скачивание ZIP можно отслеживать в загрузках браузера')};
   }
   $('exportBox').showModal();
@@ -395,7 +402,7 @@ $('stats').onclick=async()=>{
 function tags(){
   const ranked=!!(state.q||state.similar||state.people||state.examples);
   $('title').textContent=state.q?'Результаты поиска':state.similar?'Похожие кадры':state.people||state.examples?'Люди':
-    (nav.collections||[]).find(x=>x.id===state.collection_id)?.name||state.folder?.split('/').pop()||'Весь архив';
+    (nav.collections||[]).find(x=>x.id===state.collection_id)?.name||state.folder?.split('/').pop()||'Архив · '+profile.user;
   if(!ranked && state.sort==='relevance')state.sort='newest';
   $('sort').querySelector('[value=relevance]').disabled=!ranked;
   $('sort').value=state.sort;
@@ -478,7 +485,7 @@ function hoverPhoto(cell,a){
     clip.onplaying=()=>clip.classList.add('playing');
     clip.onerror=()=>stopHover(cell);
     cell.firstChild.after(clip);
-    clip.src='/media/hover/'+a.live_id+'/'+a.live_version;
+    clip.src=scoped('/media/hover/'+a.live_id+'/'+a.live_version);
     clip.play().catch(()=>{if(entry===hovering)stopHover()});
   },170);
 }
@@ -571,13 +578,14 @@ async function fetchPage(anchor=null){
   progress.textContent='Загружаю…';
   let success=false;
   try{
-    const p=await request('/api/page',{...state,expanded:[...expanded],offset:anchor?anchor.start:rows.length});
+    const p=await request('/api/page',{...state,include_phone:true,expanded:[...expanded],offset:anchor?anchor.start:rows.length});
     if(gen!==epoch)return;
     if(p.points)mapPoints(p.points);
     if(anchor)rows.length=anchor.start;
     rows.push(...p.items);total=p.total;more=p.more;
     const files=p.files??total;
-    $('count').textContent=fmt(files)+(more?'+':'')+' файлов'+(total!==files?' · '+fmt(total)+' карточек':'');
+    $('count').textContent=fmt(files)+(more?'+ файлов':' '+quantity(files,'файл','файла','файлов'))+
+      (total!==files?' · '+fmt(total)+' '+quantity(total,'карточка','карточки','карточек'):'');
     progress.textContent='';
     if(!p.items.length){
       if(anchor){reload();return}
@@ -675,13 +683,16 @@ async function updateInfo(){
             item.width+' × '+item.height+' · '+(item.size/1048576).toFixed(1)+' МБ',item.description]){
       if(text)box.append(el('p',text));
     }
-    box.append(button('Открыть',()=>openViewer(focus),'full'),button('Найти похожие',()=>similar(a),'search'),download);
+    box.append(button('Открыть',()=>openViewer(focus),'full'));
+    if(a.id<1e12)box.append(button('Найти похожие',()=>similar(a),'search'));
+    box.append(download);
   }catch{if(id===metaId)box.textContent='Сведения недоступны'}
 }
 let selection=[];
 function openBasket(one){
   selection=one?[one]:[...selected.values()];
   if(!selection.length)return;
+  if(selection.some(a=>a.id>=1e12)){notify('Для загруженных оригиналов подборки пока недоступны');return}
   $('saveResult').textContent='';$('albums').value='';$('albumName').value='';$('albums').onchange();
   if(selection.length>500){notify('За один раз можно добавить до 500 файлов');return}
   $('basket').showModal();
@@ -726,7 +737,7 @@ function showMedia(a,moving){
       if(!node.isConnected)return;
       showMedia(a,false);notify('Движение недоступно. Открыт снимок.');
     };
-    node.src='/media/live/'+a.live_id+'/'+a.live_version;
+    node.src=scoped('/media/live/'+a.live_id+'/'+a.live_version);
     node.play().catch(()=>{
       if(node.isConnected&&node.paused&&!node.error){
         node.onclick=()=>node.play().catch(()=>showMedia(a,false));
@@ -754,6 +765,7 @@ function openViewer(i){
   const a=rows[i];
   $('caption').textContent=a.filename+' · '+stamp(a.captured_at);
   $('download').href=media(a,'original');
+  $('like').hidden=$('pick').hidden=a.id>=1e12;
   showMedia(a,true);
   film.replaceChildren();
   for(let j=Math.max(0,i-5);j<=Math.min(rows.length-1,i+5);j++){
@@ -794,8 +806,22 @@ document.onkeydown=e=>{
   }else if(e.ctrlKey&&e.key.toLowerCase()==='k'){e.preventDefault();$('query').focus();$('query').select()}
   else if(e.key==='Escape'){closeRail();toggleDetails(false)}
 };
-function unlock(){
+function unlock(identity){
+  profile=identity;
+  if(profile.needs_change){editAccount(false);return}
+  $('myArchive').textContent='Архив · '+profile.user;
+  $('addUser').hidden=!profile.owner;
+  $('menu').title='Архив · '+profile.user;
+  if(!profile.owner){
+    for(const id of ['persons','places','mapToggle','add','collect','collections','stacks'])$(id).hidden=true;
+    $('collections').previousElementSibling.hidden=true;
+    $('query').placeholder='Имя файла или папки';
+  }
   logged=true;$('gate').hidden=true;shell.hidden=false;closeRail();
   measure();reload();navigate().catch(()=>notify('Не удалось загрузить список папок'));
 }
-document.addEventListener('DOMContentLoaded',()=>request('/api/me').then(unlock).catch(lock));
+document.addEventListener('DOMContentLoaded',()=>location.search==='?signin'?lock():request('/api/me').then(unlock).catch(lock));
+window.addEventListener('pageshow',e=>{if(e.persisted)location.reload()});
+document.addEventListener('visibilitychange',()=>{
+  if(!document.hidden&&logged)request('/api/me').catch(()=>{});
+});

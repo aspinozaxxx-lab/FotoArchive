@@ -10,6 +10,8 @@
 <script defer src="/app.js"></script>
 <script defer src="/people.js"></script>
 <script defer src="/places.js"></script>
+<script defer src="/account.js"></script>
+<script defer src="/import.js"></script>
 </head>
 <body>
 <form id="gate" hidden>
@@ -38,6 +40,7 @@
   </header>
   <aside id="rail">
     <button id="archive" class="on" data-icon="books">Весь архив</button>
+    <button id="importFolder" data-icon="folder"><span>Загрузить папку</span></button>
     <button id="persons" data-icon="people">Люди</button>
     <button id="places" data-icon="place">Места</button>
     <h3 id="folderTitle">Папки <span id="folderTotal"></span></h3>
@@ -88,8 +91,41 @@
   </section>
   <aside id="details" hidden><div class="row"><h2>Сведения</h2><button id="closeInfo" data-icon="x" title="Скрыть сведения"></button></div><div id="metadata"></div></aside>
 </main>
-<dialog id="settings"><div class="row"><h2>Фотоархив</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+<dialog id="settings"><div class="row"><h2 id="myArchive">Фотоархив</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <button id="importMenu" data-icon="folder">Загрузить папку</button>
+  <button id="changePassword" data-icon="key">Сменить пароль</button>
+  <button id="addUser" data-icon="people" hidden>Создать архив пользователя</button>
   <button id="logout" data-icon="logout">Выйти</button>
+</dialog>
+<dialog id="credentials"><form id="accountForm">
+  <div class="row"><h2 id="accountTitle">Смена пароля</h2><button type="button" id="closeAccount" data-icon="x" title="Закрыть"></button></div>
+  <label id="newNameLabel">Имя для входа<input id="newName" autocomplete="off" maxlength="100"></label>
+  <label id="folderLabel">Папка архива<input id="archiveDir" maxlength="63" pattern="[A-Za-z0-9][A-Za-z0-9_\x2D]{0,62}" placeholder="FamilyFoto" title="Латинские буквы, цифры, дефис и подчёркивание" autocomplete="off"></label>
+  <label><span id="currentLabel">Текущий пароль</span><input id="currentPassword" type="password" maxlength="512" autocomplete="current-password" required></label>
+  <label><span id="nextLabel">Новый пароль</span><input id="newPassword" type="password" maxlength="512" autocomplete="new-password" required></label>
+  <label>Повторите пароль<input id="againPassword" type="password" maxlength="512" autocomplete="new-password" required></label>
+  <div class="formFeedback" role="alert" id="accountError"></div>
+  <button class="primary" id="accountSubmit">Сохранить</button>
+</form></dialog>
+<dialog id="disk">
+  <div class="row"><h2>Загрузка с диска</h2><button data-close data-icon="x" title="Свернуть"></button></div>
+  <div class="destination" id="destination"></div>
+  <input hidden id="diskInput" type="file" webkitdirectory multiple>
+  <button class="primary" id="chooseDisk" data-icon="folder">Выбрать папку на диске</button>
+  <p id="reselect">Чтобы продолжить прерванную загрузку, выберите ту же папку.</p>
+  <section id="batch" hidden>
+    <div class="row"><strong id="diskName"></strong><span id="diskCount"></span></div>
+    <progress id="diskBar" max="1" value="0" aria-label="Загружено"></progress>
+    <div id="diskState" role="status"></div>
+    <div id="diskCurrent"></div>
+    <div id="diskReport"></div>
+    <details id="diskErrors" hidden><summary>Не загружено</summary><ul id="diskList"></ul></details>
+  </section>
+  <div class="row" id="diskControls" hidden>
+    <button id="diskPause">Пауза</button>
+    <button id="diskResume" class="primary">Продолжить</button>
+    <button id="diskShow" data-icon="books">Открыть архив</button>
+  </div>
 </dialog>
 <dialog id="filters"><form id="filterForm">
   <div class="row"><h2>Фильтры</h2><button type="button" data-close data-icon="x" title="Закрыть"></button></div>

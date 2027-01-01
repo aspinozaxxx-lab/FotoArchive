@@ -28,6 +28,22 @@ label{color:var(--dim);display:block}input,select{color:var(--text)}
 #authError,#saveResult{color:#ffaaba}
 .brand{font-size:18px;font-weight:700;letter-spacing:-.45px;gap:8px;display:flex;align-items:center}
 .brand img{width:26px;filter:drop-shadow(0 0 9px var(--a))}
+#settings button:not([data-close]){justify-content:start;padding:10px 12px;background:var(--soft)}
+#settings button:hover,#importFolder:hover{color:var(--accent)}
+#myArchive,.destination,#diskCurrent,#diskName,#diskList{overflow-wrap:anywhere}
+#diskCount{white-space:nowrap;color:var(--dim)}
+#diskState{font-weight:600}
+#diskCurrent,#reselect{color:var(--dim);font-size:13px}
+#diskReport{color:var(--dim);display:flex;flex-wrap:wrap;gap:6px 16px}
+#diskReport span{white-space:nowrap}
+#diskControls{flex-wrap:wrap}
+#diskErrors{color:#ffd2a1}#diskList{padding-left:18px;max-height:22dvh;overflow:auto}
+#disk summary{cursor:pointer}
+#batch{display:grid;gap:10px}
+#diskBar{width:100%;height:9px;accent-color:var(--accent)}
+.formFeedback{color:#ffc396}.formFeedback:empty{display:none}
+.destination,#importFolder{color:var(--accent)}
+#importFolder span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 #shell{width:100%;height:100%;display:grid;grid-template-rows:36px minmax(0,1fr);grid-template-columns:clamp(254px,19vw,328px) minmax(0,1fr) auto;overflow:hidden}
 header,.actions,.row,footer,.seg,#tags,#search{display:flex;align-items:center;gap:7px}
 header{grid-column:1/-1;background:#ffffff03;border-bottom:1px solid #ffffff0f;padding:0 8px}

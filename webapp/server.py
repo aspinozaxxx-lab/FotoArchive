@@ -1,4 +1,4 @@
-"""HTTPS for one local FotoArchive account. Bind only loopback and the selected LAN IP."""
+"""HTTPS access to private FotoArchive libraries on the local network."""
 import asyncio
 import errno
 from collections import defaultdict, deque, OrderedDict
@@ -12,6 +12,7 @@ from pathlib import Path
 import secrets
 import signal
 import ssl
+import sqlite3
 import time
 from urllib.parse import quote
 
@@ -22,7 +23,8 @@ from argon2.exceptions import VerificationError
 from fotoarchive.config import Settings
 from . import CONFIG, RUNTIME
 from .library import Library, Files, save_selection, string
-from . import download, people, phone
+from . import download, people, phone, imports as incoming
+from .accounts import Accounts, username
 from .maps import Maps
 from .reconcile import Reconciler
 
@@ -43,68 +45,129 @@ HEADERS = {
 
 
 class Sessions:
-    def __init__(self,account,clock=time.monotonic):
-        self.user = account['user']
-        self.phc = account['password_hash']
+    def __init__(self, account, clock=time.monotonic, *, accounts=None):
+        self.accounts = accounts
         self.clock = clock
         self.tokens = OrderedDict()
         self.attempts = defaultdict(deque)
         self.hasher = PasswordHasher()
         self.checking = asyncio.Semaphore(2)
+        self.changing = asyncio.Lock()
 
-    def valid(self,key):
-        pair = self.tokens.get(key)
-        if not pair:
+    def valid(self, key):
+        session = self.tokens.get(key)
+        if not session:
             return False
         now = self.clock()
-        started,used = pair
-        if now-used>=IDLE or now-started>=MAX_AGE:
+        started, used = session[:2]
+        if now-used >= IDLE or now-started >= MAX_AGE:
             del self.tokens[key]
             return False
-        self.tokens[key] = (started,now)
+        self.tokens[key] = (started, now, *session[2:])
         self.tokens.move_to_end(key)
         return True
 
-    async def login(self,request):
-        data = await body(request)
-        name,pw = data.get('user'),data.get('password')
-        if not isinstance(name,str) or not isinstance(pw,str) or len(name)>100 or len(pw)>512:
+    def authenticate(self, request):
+        key = request.cookies.get(COOKIE)
+        if not self.valid(key):
             raise web.HTTPUnauthorized()
+        user, scope = self.tokens[key][2:]
+        supplied = [request.headers.get('X-FotoArchive-Session'), request.query.get('session')]
+        if any(value is not None and value != scope for value in supplied):
+            raise web.HTTPUnauthorized()
+        if user.temporary and request.path not in ('/api/me', '/api/logout', '/api/password'):
+            raise web.HTTPForbidden()
+        request['account'], request['scope'] = user, scope
+
+    @staticmethod
+    def profile(user, scope):
+        return dict(user=user.name, owner=user.owner, session=scope, needs_change=bool(user.temporary))
+
+    def issue(self, request, user):
+        now = self.clock()
+        token, scope = secrets.token_urlsafe(32), secrets.token_hex(16)
+        self.tokens.pop(request.cookies.get(COOKIE), None)
+        self.tokens[token] = (now, now, user, scope)
+        while len(self.tokens) > 128:
+            self.tokens.popitem(last=False)
+        response = web.json_response(self.profile(user, scope))
+        response.set_cookie(COOKIE, token, secure=True, httponly=True, samesite='Strict', path='/')
+        return response
+
+    async def verify(self, request, user, pw):
+        if not isinstance(pw, str) or len(pw) > 512:
+            return False
         now = self.clock()
         for key in list(self.attempts):
             bucket = self.attempts[key]
-            while bucket and now-bucket[0]>=300:
+            while bucket and now-bucket[0] >= 300:
                 bucket.popleft()
             if not bucket:
                 del self.attempts[key]
-        for key,limit in [(request.remote,6),('*',30)]:
-            if len(self.attempts[key])>=limit:
+        for key, limit in [(request.remote, 6), ('*', 30)]:
+            if len(self.attempts[key]) >= limit:
                 raise web.HTTPTooManyRequests(headers={'Retry-After':'300'})
-        for key in (request.remote,'*'):
+        for key in (request.remote, '*'):
             self.attempts[key].append(now)
+        # Also do a real Argon2 verification for unknown names.
+        candidate = user or next(iter(self.accounts.users.values()))
         async with self.checking:
             try:
-                ok = await asyncio.to_thread(self.hasher.verify,self.phc,pw)
-            except VerificationError:
+                ok = await asyncio.to_thread(self.hasher.verify, candidate.password_hash, pw)
+            except (VerificationError, UnicodeError):
                 ok = False
-        if not ok or not secrets.compare_digest(name.encode(),self.user.encode()):
-            raise web.HTTPUnauthorized()
-        for key in (request.remote,'*'):
+        if not ok or not user or self.accounts.users.get(user.name.casefold()) != user:
+            return False
+        for key in (request.remote, '*'):
             if now in self.attempts[key]:
                 self.attempts[key].remove(now)
-        token = secrets.token_urlsafe(32)
-        self.tokens.pop(request.cookies.get(COOKIE),None)
-        self.tokens[token] = (now,now)
-        while len(self.tokens)>24:
-            self.tokens.popitem(last=False)
-        response = web.json_response({'user':self.user})
-        response.set_cookie(COOKIE,token,secure=True,httponly=True,samesite='Strict',path='/')
-        return response
+        return True
 
-    async def logout(self,request):
-        self.tokens.pop(request.cookies.get(COOKIE),None)
-        response = web.json_response({'ok':True})
-        response.set_cookie(COOKIE,'',secure=True,httponly=True,samesite='Strict',path='/',max_age=0)
+    async def login(self, request):
+        data = await body(request)
+        try:
+            name = username(data.get('user'))
+        except ValueError:
+            raise web.HTTPUnauthorized()
+        user = self.accounts.users.get(name.casefold())
+        if not await self.verify(request, user, data.get('password')):
+            raise web.HTTPUnauthorized()
+        return self.issue(request, user)
+
+    async def edit(self, request):
+        user = request['account']
+        create = request.path == '/api/users'
+        if create and not user.owner:
+            raise web.HTTPForbidden()
+        data = await body(request)
+        password = data.get('new_password')
+        if not isinstance(password, str) or not (6 if create else 12) <= len(password) <= 512 or not password.strip():
+            raise web.HTTPBadRequest()
+        if not create and password == data.get('current_password'):
+            raise web.HTTPBadRequest()
+        async with self.changing:
+            if not await self.verify(request, user, data.get('current_password')):
+                raise web.HTTPForbidden()
+            async with self.checking:
+                phc = await asyncio.to_thread(self.hasher.hash, password)
+            self.authenticate(request)
+            if create:
+                name = username(data.get('user'))
+                try:
+                    self.accounts.add(name, data.get('folder'), phc, len(password) < 12)
+                except (FileExistsError, sqlite3.IntegrityError):
+                    raise web.HTTPConflict()
+                return web.json_response(dict(user=name), status=201)
+            self.accounts.change(user, phc)
+            for key, session in list(self.tokens.items()):
+                if session[2].archive_id == user.archive_id:
+                    del self.tokens[key]
+            return self.issue(request, self.accounts.users[user.name.casefold()])
+
+    async def logout(self, request):
+        self.tokens.pop(request.cookies.get(COOKIE), None)
+        response = web.json_response({'ok': True})
+        response.set_cookie(COOKIE, '', secure=True, httponly=True, samesite='Strict', path='/', max_age=0)
         return response
 
 
@@ -137,7 +200,8 @@ def tiny_image(source, asset_id, version):
 
 
 def create_app(account,cfg):
-    sessions = Sessions(account)
+    accounts = Accounts(cfg, account)
+    sessions = Sessions(account, accounts=accounts)
     lan = ip_network(account['network'])
     additional = tuple(ip_network(value) for value in account.get('additional_networks', ()))
     if any(not net.is_private or net.prefixlen < 16 for net in additional):
@@ -145,6 +209,8 @@ def create_app(account,cfg):
     hosts = {f'{host}:{PORT}' for host in ('localhost','127.0.0.1',account['host'])}
     public = {'/':'index.html','/app.js':'app.js','/studio.css':'studio.css','/iris.svg':'iris.svg'}
     public.update({'/people.js':'people.js','/places.js':'places.js'})
+    public.update({'/account.js':'account.js','/import.js':'import.js','/digest.js':'digest.js',
+                   '/sha256.js':'sha256.js'})
     reader = Library(cfg)
     ranked = Library(cfg)
     tree = Library(cfg)
@@ -158,8 +224,21 @@ def create_app(account,cfg):
     search = ThreadPoolExecutor(1,thread_name_prefix='search')
     media = ThreadPoolExecutor(4,thread_name_prefix='files')
     images = ThreadPoolExecutor(2,thread_name_prefix='decode')
-    inbox = phone.PhoneInbox(cfg.data_dir / 'phone-inbox')
-    reconcile = Reconciler(cfg, inbox)
+    stores = {}
+    def store(user):
+        if user.archive_id not in stores:
+            if user.owner:
+                box = phone.PhoneInbox(cfg.data_dir / 'phone-inbox')
+            else:
+                box = phone.PhoneInbox(accounts.folder(user), check_root=partial(accounts.folder, user))
+            stores[user.archive_id] = (box, Reconciler(cfg if user.owner else None, box))
+        return stores[user.archive_id]
+
+    for user in accounts.users.values():
+        try:
+            store(user)
+        except OSError:
+            LOG.error('Account storage unavailable')
     audits = ThreadPoolExecutor(1,thread_name_prefix='reconcile')
     checking = asyncio.Semaphore(2)
     imports = ThreadPoolExecutor(1,thread_name_prefix='phone')
@@ -179,11 +258,19 @@ def create_app(account,cfg):
                 or request.content_type!=mime or request.headers.get('X-FotoArchive')!='1'
                 or request.headers.get('Content-Encoding','identity')!='identity'):
             raise web.HTTPForbidden()
-        if request.path not in public and request.path!='/api/login' and not sessions.valid(request.cookies.get(COOKIE)):
-            raise web.HTTPUnauthorized()
         if waiting.locked():
             raise web.HTTPServiceUnavailable()
         try:
+            if request.path not in public and request.path != '/api/login':
+                sessions.authenticate(request)
+                user = request['account']
+                if request.path not in ('/api/me','/api/password','/api/logout','/api/users'):
+                    if not user.owner:
+                        if not (request.path in ('/api/navigation','/api/status','/api/counts','/api/page','/api/phone')
+                                or request.path.startswith(('/api/phone/','/media/','/map/'))):
+                            raise web.HTTPNotFound()
+                        accounts.folder(user)
+                    request['inbox'], request['reconcile'] = store(user)
             async with waiting:
                 return await handler(request)
         except web.HTTPException:
@@ -218,14 +305,20 @@ def create_app(account,cfg):
         loop = asyncio.get_running_loop()
         pool = views
         if action=='me':
-            return web.json_response(dict(user=sessions.user))
+            return web.json_response(sessions.profile(request['account'], request['scope']))
+        owner = request['account'].owner
+        inbox = request['inbox']
         if action=='page':
             data = await body(request)
-            if any(data.get(k) for k in ('q','similar','people','examples')):
+            if not owner:
+                fn = partial(inbox.catalog_page, None, data)
+            elif any(data.get(k) for k in ('q','similar','people','examples')):
                 pool = search
-            fn = partial((ranked if pool is search else reader).page,data)
-            if pool is views and data.get('include_phone') is True:
+                fn = partial(ranked.page,data)
+            elif data.get('include_phone') is True:
                 fn = partial(inbox.catalog_page,reader,data)
+            else:
+                fn = partial(reader.page, data)
         elif action=='person':
             pool = navigation
             pid = string(await body(request),'id',64)
@@ -237,15 +330,15 @@ def create_app(account,cfg):
             pool = navigation
             fn = partial(people.save_person,cfg,await body(request))
         elif action=='navigation':
-            if not warming:
+            if owner and not warming:
                 warming.append(loop.run_in_executor(search,ranked.warm_search))
             pool = navigation
-            fn = tree.navigation
+            fn = partial(incoming.navigation, inbox, tree if owner else None)
         elif action=='counts':
             pool = navigation
-            fn = partial(tree.counts,await body(request))
+            fn = partial(incoming.navigation, inbox, tree if owner else None, await body(request))
         elif action=='status':
-            fn = reader.status
+            fn = partial(incoming.status, inbox, reader if owner else None)
         elif action=='collect':
             fn = partial(save_selection,cfg,await body(request))
         else:
@@ -287,12 +380,14 @@ def create_app(account,cfg):
         return MediaResponse(path,headers={'Content-Type':'image/webp'})
 
     async def phone_page(request):
+        inbox = request['inbox']
         offset = int(request.query.get('offset','0'))
         limit = int(request.query.get('limit','72'))
         result = await asyncio.get_running_loop().run_in_executor(media,inbox.page,offset,limit)
         return web.json_response(result)
 
     async def reconcile_phone(request):
+        reconcile = request['reconcile']
         from threading import Event
         if checking.locked():
             raise web.HTTPTooManyRequests(headers={'Retry-After':'2'})
@@ -306,6 +401,7 @@ def create_app(account,cfg):
                 cancelled.set()
 
     async def transfer(request):
+        inbox = request['inbox']
         if uploads.locked():
             raise web.HTTPTooManyRequests(headers={'Retry-After':'2'})
         async with uploads:
@@ -329,9 +425,12 @@ def create_app(account,cfg):
             return web.json_response(result)
 
     async def serve(request):
+        inbox = request['inbox']
         args = request.match_info
         kind = args['kind']
         asset_id,version = int(args['id']),int(args['version'])
+        if not request['account'].owner and asset_id < phone.BASE:
+            raise web.HTTPNotFound()
         source = inbox if asset_id>=phone.BASE else files
         # A fresh phone thumbnail may still need a decoder. Keep file workers
         # available for paging, originals and the existing archive.
@@ -362,13 +461,16 @@ def create_app(account,cfg):
         loop = asyncio.get_running_loop()
         while True:
             preview_wakeup.clear()
-            try:
-                if await loop.run_in_executor(previews, inbox.render_next):
-                    # Let interactive reads acquire the decoder between jobs.
-                    await asyncio.sleep(0.02)
-                    continue
-            except Exception as exc:
-                LOG.warning('Phone preview worker error (%s)', type(exc).__name__)
+            rendered = False
+            for inbox, _ in list(stores.values()):
+                try:
+                    if await loop.run_in_executor(previews, inbox.render_next):
+                        rendered = True
+                        await asyncio.sleep(0.02)
+                except Exception as exc:
+                    LOG.warning('Preview worker error (%s)', type(exc).__name__)
+            if rendered:
+                continue
             try:
                 await asyncio.wait_for(preview_wakeup.wait(), timeout=20)
             except asyncio.TimeoutError:
@@ -386,7 +488,8 @@ def create_app(account,cfg):
         await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)
         maps.close()
-        await loop.run_in_executor(audits,reconcile.close)
+        for _, reconcile in stores.values():
+            await loop.run_in_executor(audits,reconcile.close)
         for pool in (views,media,images,search,navigation,cartography,exports,imports,audits,previews):
             pool.shutdown(cancel_futures=True)
 
@@ -396,6 +499,8 @@ def create_app(account,cfg):
     for route in public:
         app.router.add_get(route,static)
     app.router.add_post('/api/login',sessions.login)
+    app.router.add_post('/api/password',sessions.edit)
+    app.router.add_post('/api/users',sessions.edit)
     app.router.add_post('/api/logout',sessions.logout)
     app.router.add_get('/api/phone',phone_page)
     app.router.add_post('/api/phone/check',reconcile_phone)

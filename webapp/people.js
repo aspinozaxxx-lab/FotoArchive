@@ -74,7 +74,7 @@ function detailFaces(img,a){
 setBoxes(boxesVisible);
 function portrait(id){
   const img=el('img');img.alt='Пример лица';img.loading='lazy';
-  img.src='/portrait/'+encodeURIComponent(id);
+  img.src=scoped('/portrait/'+encodeURIComponent(id));
   img.onerror=()=>{img.alt='Нет фото';img.classList.add('missing')};
   return img;
 }
@@ -214,7 +214,7 @@ async function showContext(f){
   const box=$('contextPhoto'),img=el('img');
   img.alt='Кадр с выбранным лицом';box.replaceChildren(img);
   $('facePhoto').showModal();
-  img.src=f.timestamp_ms!=null?'/face-frame/'+encodeURIComponent(f.id):media(a,'preview');
+  img.src=f.timestamp_ms!=null?scoped('/face-frame/'+encodeURIComponent(f.id)):media(a,'preview');
   img.onerror=()=>{if(img.isConnected)box.textContent='Кадр недоступен'};
   addBoxes(img,[f],false);
 }

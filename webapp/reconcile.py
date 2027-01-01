@@ -128,15 +128,16 @@ class Reconciler:
         if not isinstance(entries, list) or not 1 <= len(entries) <= 64:
             raise ValueError('items')
         batch = [parts(entry) for entry in entries]
-        archive = self._index()
+        # A newly provisioned archive only contains its own checked imports.
+        archive = self._index() if self.cfg is not None else None
         results = []
         with closing(self.inbox._open()) as inbox:
             for wanted in batch:
                 if cancelled():
                     break
                 incoming = self._inbox(inbox, wanted)
-                result = incoming if incoming=='inbox' else self._library(archive, wanted)
-                if result=='missing' and (incoming=='unavailable' or not self.cfg.root.is_dir()):
+                result = incoming if incoming=='inbox' or archive is None else self._library(archive, wanted)
+                if result=='missing' and (incoming=='unavailable' or (self.cfg and not self.cfg.root.is_dir())):
                     result = 'unavailable'
                 results.append(result)
         return {'results': results}
