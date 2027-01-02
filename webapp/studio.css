@@ -324,4 +324,6 @@ body.noBoxes .faceLayer:not(.context) .faceHit{opacity:0}
 #mapCanvas .maplibregl-ctrl-group button{padding:0}
 @media(max-width:700px){#mapTools #mapHint{display:none}#mapTools button,#mapTools label{padding:4px 3px}#mapTools{gap:2px}#mapTools #mapClose{margin-left:auto}}
 
-#count .pageLatency{min-height:0;padding:0 7px 0 0;background:none;color:var(--accent);border:0;font:inherit;font-variant-numeric:tabular-nums;cursor:pointer}
+#dashboard #pageTimings{margin-top:10px;padding:10px 12px;border-radius:12px;background:var(--tint);font-variant-numeric:tabular-nums}
+#pageTimings summary{cursor:pointer;color:var(--accent);font-weight:600}
+#pageTimings div{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:5px 16px;margin-top:8px;color:var(--dim);font-size:12px}

@@ -745,7 +745,8 @@ function toggleStack(a,i){
   if(expanded.has(a.stack_key))expanded.delete(a.stack_key);else expanded.add(a.stack_key);
   reload({key:a.stack_key,index:i,dy:topOf(i)-sc.scrollTop});
 }
-function showLatency(p,elapsed){
+function recordLatency(p,elapsed){
+  if(!profile?.owner)return;
   const timing=p.timing;
   if(!timing)return;
   const ms=v=>Math.round(v).toLocaleString('ru-RU')+' мс';
@@ -755,11 +756,10 @@ function showLatency(p,elapsed){
     ['Вне сервера',Math.max(0,elapsed-timing.server_ms)]]
     .filter(([,v])=>Number.isFinite(v)).map(([k,v])=>k+' · '+ms(v));
   if(timing.cached)detail.push('Повторный запрос');
-  const metric=button('◷ '+ms(elapsed),()=>notify(detail.join('   /   ')));
-  metric.className='pageLatency';
-  metric.title=detail.join('\n');
-  metric.setAttribute('aria-label','Время отклика · '+ms(elapsed));
-  $('count').prepend(metric);
+  const panel=$('pageTimings');
+  panel.querySelector('summary').textContent='Время отклика · '+ms(elapsed);
+  panel.querySelector('div').replaceChildren(...detail.map(text=>el('span',text)));
+  panel.hidden=false;
 }
 async function fetchPage(anchor=null){
   if(busy)return;
@@ -778,7 +778,7 @@ async function fetchPage(anchor=null){
     const files=p.files??total;
     $('count').textContent=fmt(files)+(more?'+ файлов':' '+quantity(files,'файл','файла','файлов'))+
       (total!==files?' · '+fmt(total)+' '+quantity(total,'карточка','карточки','карточек'):'');
-    showLatency(p,elapsed);
+    if(!p.offset)recordLatency(p,elapsed);
     progress.textContent='';
     if(!p.items.length){
       if(anchor){reload();return}
