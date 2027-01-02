@@ -12,7 +12,7 @@ def photo(i):
                 captured_at='2003-05-01T10:00:00', media_kind='photo')
 
 
-@pytest.mark.parametrize('mode', [0, 1])
+@pytest.mark.parametrize('mode', [0, 1, 3])
 @pytest.mark.parametrize('stack_row', [24, 190])
 def test_stack_keeps_cover_at_same_pixel_after_expand_and_collapse(qtbot, tmp_path, mode, stack_row):
     w = MainWindow(Settings(data_dir=tmp_path), FakeBackend())

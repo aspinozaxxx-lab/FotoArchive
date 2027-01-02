@@ -11,6 +11,8 @@ class Preferences:
                 self.values = {}
         except (OSError, ValueError):
             self.values = {}
+        self.values.pop("theme", None)
+        self.values.pop("studio_theme", None)
 
     @property
     def show_face_boxes(self):

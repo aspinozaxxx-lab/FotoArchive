@@ -68,6 +68,102 @@ class FaceSearchStream:
         return hits, bool(self.heap)
 
 
+def face_batches(index, filters, excluded=()):
+    if hasattr(index, 'face_batches'):
+        return index.face_batches(filters, excluded)
+    query = (index.faces.search().where(index.face_where(filters,excluded)).limit(None)
+             .select(['unit_id','asset_id','version','vector']))
+    return query.to_batches(batch_size=2048)
+
+
+def distinct_people(masks, count):
+    """Each face can satisfy at most one identity, even with ambiguous poses."""
+    full = (1 << count) - 1
+    reachable = {0}
+    for mask in masks:
+        for used in tuple(reachable):
+            bits = mask & ~used
+            while bits:
+                bit = bits & -bits
+                reachable.add(used | bit)
+                bits ^= bit
+        if full in reachable:
+            return True
+    return False
+
+
+class CombinedFaceStream:
+    """Scan a filtered face vector batch once for all poses of a person.
+
+    The maximum cosine per face gives the same order as merging individual
+    searches and removing repeated hits. Only matching IDs spill to SQLite.
+    """
+    def __init__(self,catalog,index,vectors,filters,excluded=(),groups=(),require_all=False):
+        if hasattr(index, 'collect_flush'):
+            index.collect_flush(wait=True)
+        db = catalog.db
+        templates = []
+        for group in groups or [dict(vectors=vectors)]:
+            refs = np.asarray(group['vectors'],dtype=np.float32)
+            refs = refs / np.maximum(np.linalg.norm(refs,axis=1,keepdims=True),1e-12)
+            templates.append((refs,set(group.get('rejected',()))))
+        together = require_all and len(templates)>1
+        memberships = {}
+        db.executescript('''DROP TABLE IF EXISTS temp.face_ranking;
+            CREATE TEMP TABLE face_ranking(unit_id TEXT,asset_id INTEGER,version INTEGER,face_score REAL);''')
+        batches = face_batches(index,filters,excluded)
+        try:
+            with db:
+                for batch in batches:
+                    matrix = batch.column('vector').flatten().to_numpy(zero_copy_only=False).reshape(-1,128)
+                    best = np.full(len(matrix),-1.,dtype=np.float32)
+                    lengths = np.maximum(np.linalg.norm(matrix,axis=1),1e-12)
+                    masks = [0]*len(matrix) if together else None
+                    for group,(refs,rejected) in enumerate(templates):
+                        local = np.full(len(matrix),-1.,dtype=np.float32)
+                        for start in range(0,len(refs),32):
+                            scores = np.einsum('ij,kj->ik',matrix,refs[start:start+32])
+                            np.maximum(local,scores.max(axis=1),out=local)
+                        local /= lengths
+                        if rejected:
+                            keys = batch.column('unit_id')
+                            for i in np.flatnonzero(local>=FACE_THRESHOLD):
+                                if keys[int(i)].as_py() in rejected:
+                                    local[i] = -1.
+                        np.maximum(best,local,out=best)
+                        if together:
+                            for i in np.flatnonzero(local>=FACE_THRESHOLD):
+                                masks[i] |= 1 << group
+                    keep = np.flatnonzero(best>=FACE_THRESHOLD)
+                    if len(keep):
+                        rows = batch.select(['unit_id','asset_id','version']).take(keep).to_pylist()
+                        if together:
+                            for i,r in zip(keep,rows):
+                                memberships.setdefault(r['asset_id'], []).append(masks[i])
+                        db.executemany('INSERT INTO face_ranking VALUES(?,?,?,?)',
+                            ((r['unit_id'],r['asset_id'],r['version'],min(1.,float(best[i])))
+                             for i,r in zip(keep,rows)))
+        finally:
+            batches.close()
+        if together:
+            with db:
+                db.execute('CREATE TEMP TABLE together(asset_id INTEGER PRIMARY KEY)')
+                db.executemany('INSERT INTO together VALUES(?)',
+                               ((aid,) for aid,m in memberships.items() if distinct_people(m,len(templates))))
+                db.execute('DELETE FROM face_ranking WHERE asset_id NOT IN together')
+                db.execute('DROP TABLE together')
+        db.execute('CREATE INDEX face_order ON face_ranking(face_score DESC,asset_id,unit_id)')
+        self.db,self.offset = db,0
+
+    def next_batch(self,limit=200):
+        # Close the cursor between requests, so the stack renderer can rebuild
+        # its temporary tables on this connection.
+        rows = self.db.execute('''SELECT * FROM face_ranking ORDER BY face_score DESC,asset_id,unit_id
+                                 LIMIT ? OFFSET ?''',(limit+1,self.offset)).fetchall()
+        self.offset += min(limit,len(rows))
+        return [dict(row) for row in rows[:limit]],len(rows)>limit
+
+
 class InvalidFaceExamples(ValueError):
     def __init__(self, face_ids):
         self.invalid_face_ids = face_ids
@@ -102,9 +198,7 @@ def boundary_suggestions(index, vectors, filters, excluded=(), limit=6):
     excluded = set(excluded)
     pools = [[], []]
     pool_size = 128
-    query = (index.faces.search().where(index.face_where(filters)).limit(None)
-             .select(["unit_id", "asset_id", "version", "vector"]))
-    reader = query.to_batches(batch_size=2048)
+    reader = face_batches(index,filters)
     try:
         for batch in reader:
             matrix = batch.column("vector").flatten().to_numpy(zero_copy_only=False).reshape(-1, 128)

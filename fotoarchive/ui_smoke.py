@@ -56,7 +56,7 @@ def run(folder):
                     width=400+i%3*300,height=600,extension='.jpg',size=100,thumbnail='synthetic',media_kind='photo') for i in range(400)]
         items[190].update(stack_key='b:test',stack_count=4)
         pix=QPixmap(400,600);pix.fill(QColor('#168f82'));w.model.cache['synthetic']=pix
-        for mode in (0,1,2):
+        for mode in (0,1,2,3):
             w.layout_combo.setCurrentIndex(mode)
             w.on_event(dict(type='results',id=w.request_id,items=items[:200],total=403,page_total=400))
             w.model.accept_page(200,items[200:],400,False)
@@ -123,7 +123,7 @@ def run(folder):
         assert error==0, ('append',error)
         report['append_check']=dict(row=2197,anchor_error_px=error)
         report['async_checks']=[]
-        for mode in (0,1,2):
+        for mode in (0,1,2,3):
             w.layout_combo.setCurrentIndex(mode)
             pump(lambda:w.gallery.visualRect(w.model.index(w.model.rowCount()-1)).isValid())
             for row in (275,2197):

@@ -16,13 +16,13 @@ class DateRangeSlider(QWidget):
         self.drag = None
         self.active = "lower"
         self.histogram = []
-        self.setMinimumHeight(62)
+        self.setMinimumHeight(50)
         self.setFocusPolicy(Qt.StrongFocus)
         self.setToolTip("Перетащите края периода или выделенную полосу целиком. Стрелки меняют границу на день; Shift + стрелки сдвигают весь период.")
         self.setAccessibleName("Диапазон дат съёмки")
 
     def sizeHint(self):
-        return QSize(220, 66)
+        return QSize(200, 51)
 
     def x_for(self, value):
         return 12 + (self.width() - 24) * (value - self.minimum) / max(1, self.maximum - self.minimum)
@@ -57,7 +57,10 @@ class DateRangeSlider(QWidget):
         painter.setRenderHint(QPainter.Antialiasing)
         largest = max((count for _,count in self.histogram),default=1)
         painter.setPen(Qt.NoPen)
-        painter.setBrush(QColor(23,124,112,85))
+        accent = self.palette().highlight().color()
+        histogram = QColor(accent)
+        histogram.setAlpha(85)
+        painter.setBrush(histogram)
         for day,count in self.histogram:
             x = self.x_for(day)
             width = max(1,self.x_for(min(day+30,self.maximum))-x)
@@ -68,15 +71,15 @@ class DateRangeSlider(QWidget):
         painter.setBrush(QColor("#dce5e5"))
         painter.drawRoundedRect(QRectF(12, y-4, self.width()-24, 8), 4, 4)
         left, right = self.x_for(self.lower), self.x_for(self.upper)
-        painter.setBrush(QColor("#177c70" if self.isEnabled() else "#aababa"))
+        painter.setBrush(accent if self.isEnabled() else QColor("#aababa"))
         painter.drawRoundedRect(QRectF(left, y-4, max(1, right-left), 8), 4, 4)
         for name, x in (("lower", left), ("upper", right)):
-            painter.setPen(QPen(QColor("#177c70"), 2 if self.hasFocus() and self.active == name else 1.5))
+            painter.setPen(QPen(accent, 2 if self.hasFocus() and self.active == name else 1.5))
             painter.setBrush(QColor("white"))
             painter.drawEllipse(QPointF(x, y), 8, 8)
         painter.setPen(QColor("#7b898f"))
-        painter.drawText(QRectF(6, 41, self.width()/2, 20), Qt.AlignLeft, str(date.fromordinal(self.minimum).year))
-        painter.drawText(QRectF(self.width()/2, 41, self.width()/2-6, 20), Qt.AlignRight, str(date.fromordinal(self.maximum).year))
+        painter.drawText(QRectF(6, 33, self.width()/2, 18), Qt.AlignLeft, str(date.fromordinal(self.minimum).year))
+        painter.drawText(QRectF(self.width()/2, 33, self.width()/2-6, 18), Qt.AlignRight, str(date.fromordinal(self.maximum).year))
 
     def mousePressEvent(self, event):
         if event.button() != Qt.LeftButton:
@@ -86,6 +89,8 @@ class DateRangeSlider(QWidget):
         left, right = self.x_for(self.lower), self.x_for(self.upper)
         if abs(x-left) <= 11 or abs(x-right) <= 11:
             self.drag = "lower" if abs(x-left) <= abs(x-right) else "upper"
+            if left==right:
+                self.drag = "lower" if x<left or self.upper==self.maximum else "upper"
             self.active = self.drag
         elif left < x < right:
             self.drag = "range"

@@ -6,12 +6,11 @@ from fotoarchive.ui import MainWindow
 from test_ui import FakeBackend
 
 
-@pytest.mark.parametrize('theme', ['light', 'dark'])
-def test_drawer_fits_report_and_adapts_to_live_content_and_window_size(qtbot, tmp_path, theme):
+@pytest.mark.parametrize('width', [1480, 1920])
+def test_drawer_fits_report_and_adapts_to_live_content_and_window_size(qtbot, tmp_path, width):
     window = MainWindow(Settings(data_dir=tmp_path), FakeBackend())
     qtbot.addWidget(window)
-    window.apply_theme(theme, save=False)
-    window.resize(1480, 1200)
+    window.resize(width, 1200)
     window.show()
     window.pipeline_label.setText('Подготовка CPU: до 6 процессов · GPU: лица + описания')
     window.source_label.setText('Источник: 126 546 фото и видео во всех добавленных папках')
@@ -43,9 +42,10 @@ def test_drawer_fits_report_and_adapts_to_live_content_and_window_size(qtbot, tm
     drawer.ensureWidgetVisible(window.pause_button)
     qtbot.wait(30)
     assert drawer.viewport().rect().contains(window.pause_button.mapTo(drawer.viewport(), window.pause_button.rect().center()))
-    assert drawer.mapTo(window.centralWidget(), QPoint(0, drawer.height())).y() <= window.compact_status.y()
+    status_top = window.compact_status.mapTo(window.centralWidget(), QPoint()).y()
+    assert drawer.mapTo(window.centralWidget(), QPoint(0, drawer.height())).y() <= status_top
 
-    window.resize(1480, 1200)
+    window.resize(width, 1200)
     qtbot.waitUntil(lambda: drawer.verticalScrollBar().maximum() == 0)
     window.remote_panel.warning.hide()
     window.updates_label.hide()

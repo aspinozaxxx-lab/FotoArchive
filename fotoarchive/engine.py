@@ -5,6 +5,7 @@ import json
 import queue
 import time
 import traceback
+import numpy as np
 from collections import deque
 from contextlib import ExitStack
 from pathlib import Path
@@ -22,6 +23,9 @@ class Engine:
     def __init__(self, cfg: Settings, emit=lambda event: None):
         self.cfg, self.emit = cfg, emit
         cfg.initialize()
+        if (cfg.data_dir/'models/video-omni/MiniCPM-o-4_5-Q4_K_M.gguf').is_file():
+            from .video_setup import install_runtime
+            install_runtime(cfg)
         self.lock = FileLock(cfg.data_dir / "worker.lock")
         try:
             self.lock.acquire(timeout=0)
@@ -29,6 +33,8 @@ class Engine:
             raise RuntimeError("Этот каталог уже обрабатывается другим экземпляром приложения.") from exc
         try:
             self.catalog = Catalog(cfg)
+            from .trash import Trash
+            self.trash_errors = Trash(self.catalog).recover()
             self.catalog.recover()
             from .media_upgrade import apply
             apply(self.catalog)
@@ -56,6 +62,10 @@ class Engine:
 
     def vision(self):
         if self.vlm is None:
+            # Interactive verification takes priority and cannot share the
+            # 12 GiB device with the large audiovisual language model.
+            if self.pipeline.videos.pending:
+                self.pipeline.videos.cancel()
             self.vlm = VisionLanguage(self.cfg)
         return self.vlm
 
@@ -73,7 +83,7 @@ class Engine:
 
     def load_faces(self, asset_id, unit_id=None):
         asset = self.catalog.media_units.asset_at(self.catalog.get(asset_id), unit_id)
-        if not asset:
+        if not asset or not asset['present']:
             return []
         unit_id = asset.get('unit_id')
         unit_done = self.catalog.db.execute("SELECT status FROM unit_jobs WHERE unit_id=? AND stage='faces'", (unit_id,)).fetchone() if unit_id else None
@@ -126,6 +136,11 @@ class Engine:
             return None
         valid = []
         for job, asset, result in prepared:
+            if job.get('unit_id') and not self.catalog.db.execute("""
+                SELECT 1 FROM unit_jobs WHERE unit_id=? AND stage='embedding'
+                AND status='running' AND file_version=?""", (job['unit_id'],job['file_version'])).fetchone():
+                # A full AV result can supersede an in-flight sampled frame.
+                continue
             current = self.catalog.get(asset['id'])
             if not current or not current['present'] or current['version'] != job['file_version']:
                 continue
@@ -143,18 +158,20 @@ class Engine:
                 self.emit({'type':'job_error','message':f"{asset['filename']}: {exc}"})
         if valid:
             self.emit({'type':'working','stage':'embedding',
-                       'filename':f"{valid[0][1]['filename']} · {len(valid)} фото"})
+                       'filename':f"{valid[0][1]['filename']} · {len(valid)} изобр."})
             started = time.perf_counter()
             try:
                 vectors = self.embeddings().prepared_images([result['pixels'] for _, _, result in valid])
                 if len(vectors) != len(valid):
                     raise ValueError('Неполный результат обработки порции изображений')
             except Exception as exc:
+                if isinstance(exc, GPUUnavailable):
+                    self.embedder = None
+                    self.catalog.requeue_jobs([job for job, _, _ in valid])
+                    raise
                 for job, asset, result in valid:
                     self.catalog.finish_job(job, result.get('elapsed', 0), str(exc))
                     self.emit({'type':'job_error','message':f"{asset['filename']}: {exc}"})
-                if isinstance(exc, GPUUnavailable):
-                    raise
             else:
                 elapsed = (time.perf_counter()-started)/len(valid)
                 for (job, asset, result), vector in zip(valid, vectors):
@@ -214,11 +231,13 @@ class Engine:
             else:
                 self.catalog.complete_caption(job, result)
             self.catalog.finish_job(job, time.perf_counter() - start)
+        except GPUUnavailable:
+            self.face_models = self.embedder = None
+            self.catalog.requeue_jobs([job])
+            raise
         except Exception as exc:
             self.catalog.finish_job(job, time.perf_counter() - start, f"{type(exc).__name__}: {exc}")
             self.emit({"type": "job_error", "message": f"{asset['filename']}: {exc}"})
-            if isinstance(exc, GPUUnavailable):
-                raise
         self.flush_progress()
         return job
 
@@ -252,6 +271,62 @@ class Engine:
             cleanup.callback(self.pipeline.close)
 
 
+class ProgressReader:
+    """One consistent read snapshot at a time, independently of job dispatch."""
+    def __init__(self, catalog, shutdown):
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix='progress')
+        self.shutdown = shutdown
+        self.pending = None
+        saved = catalog.state('startup_status', {})
+        self.stats = saved.get('stats', {})
+        self.counts = saved.get('inventory', {}).get('counts', {})
+        self.revision = catalog.state('source_inventory', {}).get('completed_at')
+
+    def read(self, cfg, ready):
+        import sqlite3
+        from .inventory import SourceInventory
+        reader = Catalog.open_reader(cfg)
+        try:
+            reader.db.execute('PRAGMA cache_size=-98304')
+            reader.db.execute('PRAGMA mmap_size=2147418112')
+            reader.db.set_progress_handler(lambda: int(self.shutdown.is_set()), 10000)
+            reader.db.execute('BEGIN')
+            revision = reader.state('source_inventory', {}).get('completed_at')
+            counts = SourceInventory.counts(reader.db, cfg) if ready else {}
+            return reader.stats(counts), counts, revision
+        except sqlite3.OperationalError:
+            if not self.shutdown.is_set():
+                import logging
+                logging.getLogger(__name__).exception('Catalogue progress read failed')
+        finally:
+            reader.close()
+
+    def snapshot(self, inventory):
+        from dataclasses import replace
+        if self.pending and self.pending.done():
+            result = self.pending.result()
+            self.pending = None
+            if result:
+                self.stats, self.counts, self.revision = result
+        if self.pending is None:
+            self.pending = self.pool.submit(self.read,replace(inventory.cfg),inventory.phase=='ready')
+            if not self.stats:
+                # A brand-new catalogue can usually deliver exact initial counts.
+                try:
+                    result = self.pending.result(timeout=.025)
+                    self.pending = None
+                    if result:
+                        self.stats, self.counts, self.revision = result
+                except TimeoutError:
+                    pass
+        counts = self.counts if self.revision == inventory.saved.get('completed_at') else {}
+        return self.stats, inventory.status(counts=counts)
+
+    def close(self):
+        self.pool.shutdown(wait=True, cancel_futures=True)
+
+
 def worker_main(data_dir, commands, events, shutdown, interactive_state=None, remote_lifetime=None):
     """One owner for DB/index writes and GPU sessions; UI never runs inference."""
     cfg = Settings.load(data_dir)
@@ -268,6 +343,8 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 events.put(event)
 
     engine = None
+    progress = None
+    live_pool = live_scan = None
     from .search_history import SearchHistory
     search_history = SearchHistory()
     try:
@@ -275,6 +352,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
         from .orientation_engine import OrientationService
         orientation = OrientationService(engine)
         pipeline = engine.pipeline
+        progress = ProgressReader(engine.catalog, shutdown)
         if remote_lifetime is not None:
             from .remote_jobs import RemoteJobs
             pipeline.remote = RemoteJobs(engine,lambda: not shutdown.is_set() and
@@ -289,8 +367,25 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
         last_status = 0
         last_saved_status = 0
         maintenance_needed = False
+        drain_outbox = bool(engine.catalog.db.execute('SELECT 1 FROM outbox LIMIT 1').fetchone())
+        file_batch = None
         emit({"type": "ready", "facets": engine.catalog.facets(), "includes": cfg.includes})
+        if not engine.catalog.state('live_photo_v1'):
+            from concurrent.futures import ThreadPoolExecutor
+            from .live_photos import scan_existing, install
+            live_pool = ThreadPoolExecutor(1,thread_name_prefix='live-photos')
+            live_scan = live_pool.submit(scan_existing,cfg,shutdown.is_set)
+        if engine.trash_errors:
+            emit(dict(type='trash_error',message='Не удалось сверить корзину.\n'+'\n'.join(engine.trash_errors[:10])))
         while not shutdown.is_set():
+            if live_scan and live_scan.done():
+                try:
+                    if install(engine.catalog,live_scan.result()):
+                        emit(dict(type='live_photos_ready'))
+                except Exception as exc:
+                    emit(dict(type='error',message=f'Не удалось сопоставить Live Photo. {exc}'))
+                finally:
+                    live_scan = None
             if pipeline.remote:
                 pipeline.remote.set_active(not paused)
                 if pipeline.remote.collect():
@@ -302,16 +397,23 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 engine.embedder = engine.face_models = None
             try:
                 pipeline.inventory.collect()
+                pipeline.refresh_people()
+                if pipeline.videos.collect():
+                    maintenance_needed = True
                 if pipeline.captions.collect():
                     pipeline.gpu_completed += 1
                     maintenance_needed = True
                 engine.index.collect_flush()
+                if drain_outbox and not engine.index.writing and not file_batch:
+                    # Incremental deletes/restores never require a full FTS/ANN rebuild.
+                    drain_outbox = engine.index.start_flush()
                 if pipeline.cpu.collect():
                     maintenance_needed = True
             except Exception as exc:
                 pipeline.cpu.recover_broken()
                 pipeline.inputs.cancel()
                 pipeline.captions.cancel()
+                pipeline.videos.cancel()
                 if isinstance(exc,GPUUnavailable) and cfg.remote_enabled:
                     cfg.local_enabled = False
                     cfg.save()
@@ -320,7 +422,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 engine.catalog.set_state('paused',paused)
                 emit({'type':'error','message':str(exc)})
             try:
-                command = commands.get(timeout=0 if reviewing is not None else 0.005 if (pipeline.scanning or checking or (not paused and cfg.local_enabled) or pipeline.cpu.pending) else 0.2)
+                command = commands.get(timeout=0 if file_batch or reviewing is not None else 0.005 if (pipeline.scanning or checking or (not paused and cfg.local_enabled) or pipeline.cpu.pending) else 0.2)
             except queue.Empty:
                 command = None
             if command:
@@ -332,6 +434,14 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 try:
                     if action == "stop":
                         break
+                    elif action == 'trash':
+                        if file_batch or pipeline.scanning or pipeline.inventory.counter:
+                            emit(dict(type='trash_error',message='Дождитесь окончания проверки папок или операции с корзиной.'))
+                        else:
+                            from .trash import run_batch
+                            file_batch = run_batch(engine.catalog,command['operation'],command['items'],emit,shutdown)
+                    elif file_batch and action in ('scan','check_updates','add_folder','add_folders','orientation_apply','orientation_undo'):
+                        emit(dict(type='error', message='Дождитесь завершения операции с корзиной.'))
                     elif action == 'clear_search':
                         checking.clear()
                         context = None
@@ -342,6 +452,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                         paused = True
                         pipeline.inputs.cancel()
                         pipeline.captions.cancel()
+                        pipeline.videos.cancel()
                         pipeline.cpu.cancel()
                         engine.catalog.set_state("paused", True)
                     elif action == 'remote_enabled':
@@ -357,6 +468,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                         if not cfg.local_enabled:
                             pipeline.inputs.cancel()
                             pipeline.captions.cancel()
+                            pipeline.videos.cancel()
                         else:
                             paused = False
                             engine.catalog.set_state('paused',False)
@@ -386,6 +498,21 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                         engine.catalog.retry_errors()
                         paused = False
                         engine.catalog.set_state('paused',False)
+                    elif action in ('video_model', 'rebuild_videos'):
+                        pipeline.videos.cancel()
+                        if pipeline.remote:
+                            pipeline.remote.cancel()
+                        if action == 'video_model':
+                            if command['model'] not in ('omni','internvideo'):
+                                raise ValueError('Неизвестная модель видео')
+                            cfg.video_model = command['model']
+                            cfg.save()
+                        from .video_archive import schedule
+                        count = schedule(engine.catalog, force=action == 'rebuild_videos')
+                        pipeline.videos.retry_at = 0
+                        paused = False
+                        engine.catalog.set_state('paused',False)
+                        emit(dict(type='message', message=f'Видео поставлены в очередь: {count}. Фотографии не пересчитываются.'))
                     elif action == "download_models":
                         from .bootstrap import main as download
                         download(cfg, lambda text: emit({"type": "working", "stage": "setup", "filename": text}))
@@ -486,7 +613,13 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                             if command.get('people'):
                                 vector = []
                                 for person in command['people']:
-                                    faces, vectors = resolve_examples(engine.catalog, person['examples'])
+                                    from .video_people import person_vectors
+                                    saved = person_vectors(engine.catalog, person.get('id'))
+                                    if saved:
+                                        faces = [info for key in person['examples'] if (info := engine.catalog.face_info(key))]
+                                        vectors = [np.asarray(v,dtype=np.float32) for v in saved]
+                                    else:
+                                        faces, vectors = resolve_examples(engine.catalog, person['examples'])
                                     examples.extend(faces)
                                     vector.extend(vectors)
                                     face_groups.append(dict(vectors=vectors, rejected=person.get('rejected', [])))
@@ -527,7 +660,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                         event = {"type": "search_page", "id": request_id, "view": command.get("view", 0),
                             **context.page(command.get("offset", 0), command.get("verdict", ""), expand=True), **context.counts()}
                         if command.get('layout_until'):
-                            event['layout_geometry'] = context.layout_geometry(command['layout_until'],command.get('verdict',''))
+                            event['layout_geometry'],event['layout_ids'] = context.layout_geometry(command['layout_until'],command.get('verdict',''),identities=True)
                         emit(event)
                     elif action == 'search_places' and context and request_id == context.request_id:
                         from .library import Library
@@ -549,23 +682,34 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                           "offset": command.get("offset"), "message": str(exc)})
                 # Consume pending user commands before starting another background GPU task.
                 continue
+            if file_batch:
+                try:
+                    next(file_batch)
+                    continue
+                except StopIteration as finished:
+                    result = finished.value
+                except Exception as exc:
+                    result = dict(type='trash_error',message=str(exc))
+                file_batch = None
+                checking.clear()
+                context = None
+                search_history.close()
+                pipeline.inventory.saved = engine.catalog.state('source_inventory',{})
+                last_status = 0
+                drain_outbox = True
+                emit(result)
+                continue
             if context and interactive_state is not None and context.request_id != interactive_state[0]:
                 checking.clear()
                 context = None
             if not paused:
                 try:
-                    pipeline.scan_tick()
-                    pipeline.cpu.fill()
-                    if pipeline.remote:
-                        pipeline.remote.fill()
-                    if cfg.local_enabled:
-                        pipeline.inputs.fill()
-                    if cfg.local_enabled and not checking and reviewing is None:
-                        pipeline.captions.fill()
+                    pipeline.schedule(interactive=bool(checking) or reviewing is not None)
                 except Exception as exc:
                     pipeline.cpu.cancel()
                     pipeline.inputs.cancel()
                     pipeline.captions.cancel()
+                    pipeline.videos.cancel()
                     if isinstance(exc,GPUUnavailable) and cfg.remote_enabled:
                         cfg.local_enabled = False
                         cfg.save()
@@ -604,7 +748,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                 try:
                     job = pipeline.process_gpu() if cfg.local_enabled else None
                     maintenance_needed = True
-                    unfinished = (not cfg.local_enabled and engine.catalog.db.execute("""SELECT 1 FROM jobs j JOIN assets a ON a.id=j.asset_id
+                    unfinished = (engine.catalog.db.execute("""SELECT 1 FROM jobs j JOIN assets a ON a.id=j.asset_id
                         WHERE j.status IN ('pending','running') AND a.present=1 AND j.file_version=a.version LIMIT 1""").fetchone()) if job is None and pipeline.idle else True
                     if job is None and pipeline.idle and not unfinished:
                         pipeline.cpu.close()
@@ -623,6 +767,7 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                     pipeline.cpu.cancel()
                     pipeline.inputs.cancel()
                     pipeline.captions.cancel()
+                    pipeline.videos.cancel()
                     engine.catalog.set_state("paused", paused)
                     emit({"type": "error", "message": str(exc)})
                 except Exception as exc:
@@ -630,18 +775,24 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                     pipeline.cpu.cancel()
                     pipeline.inputs.cancel()
                     pipeline.captions.cancel()
+                    pipeline.videos.cancel()
                     engine.catalog.set_state("paused",True)
                     emit({"type": "error", "message": str(exc)})
-            elif maintenance_needed and not checking and not pipeline.cpu.pending and not pipeline.captions.pending:
+            elif maintenance_needed and not checking and not pipeline.cpu.pending and not pipeline.captions.pending and not pipeline.videos.pending:
                 engine.index.flush_all()
                 engine.index.maintain()
                 maintenance_needed = False
             if time.monotonic() - last_status > 1:
-                status = {"type": "status", "stats": engine.catalog.stats(), "paused": paused,
+                stats, inventory = progress.snapshot(pipeline.inventory)
+                last_status = time.monotonic()
+                if not stats:
+                    continue
+                status = {"type": "status", "stats": stats, "paused": paused,
                       "processing_metrics":engine.metrics.snapshot(),
                       "local_enabled":cfg.local_enabled,"remote_enabled":cfg.remote_enabled,
+                      "video_model":cfg.video_model,
                       "scanning":pipeline.scanning, "scan":pipeline.scan_state,"pipeline":pipeline.status(),
-                      "inventory": pipeline.inventory.status()}
+                      "inventory": inventory}
                 emit(status)
                 if time.monotonic() - last_saved_status > 10:
                     # Persist counts, not live GPU/queue telemetry from this run.
@@ -649,10 +800,13 @@ def worker_main(data_dir, commands, events, shutdown, interactive_state=None, re
                         ('stats', 'paused', 'inventory', 'local_enabled', 'remote_enabled')})
                     last_saved_status = time.monotonic()
                 emit({'type':'orientation_progress','stats':orientation.store.stats()})
-                last_status = time.monotonic()
     except Exception as exc:
         emit({"type": "fatal", "message": str(exc), "traceback": traceback.format_exc()})
     finally:
+        if live_pool:
+            live_pool.shutdown(wait=False,cancel_futures=True)
         search_history.close()
+        if progress:
+            progress.close()
         if engine:
             engine.close()

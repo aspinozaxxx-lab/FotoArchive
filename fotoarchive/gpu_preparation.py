@@ -31,7 +31,7 @@ class EmbeddingInputs:
 
     def fill(self):
         while len(self.pending) < self.capacity:
-            job = self.catalog.next_job(('embedding',))
+            job = self.catalog.next_job(('embedding',), video_search=True)
             if job is None:
                 break
             try:

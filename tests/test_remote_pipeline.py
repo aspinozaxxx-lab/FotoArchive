@@ -74,6 +74,7 @@ def test_fast_photo_reaches_server_while_another_source_is_still_preparing(trans
         assert slow.wait(2)
         transport.queue.put((2,dict(id=2,filename='fast.jpg'),stages))
         wait_until(lambda:supervisor.store.stats(transport.session_id)['queued']==1)
+        wait_until(lambda:2 in transport.pending)
         assert not release.is_set()
         with transport.pending_lock:assert 2 in transport.pending and 1 not in transport.pending
         assert transport.transfer_status()['preparing']==1
@@ -95,6 +96,31 @@ def test_cancelling_during_preparation_never_submits_old_generation(transport_pa
         assert not transport.pending and transport.prepared.empty() and transport.results.empty()
         assert supervisor.store.stats(transport.session_id)['queued']==0
     finally:release.set()
+
+
+def test_search_results_overtake_full_background_poll_window(transport_pair,tmp_path):
+    from fotoarchive.config import EMBED_VERSION
+    transport,supervisor=transport_pair
+    session=transport.session_id
+    with transport.pending_lock:
+        for i in range(150):
+            data=pack(str(i).encode())
+            supervisor.store.put(digest(data),data)
+            transport.pending[i]=supervisor.store.submit(session,digest(data),{'caption':CAPTION_VERSION})
+    transport.search_only=True
+    wait_until(lambda:supervisor.search_only,timeout=5)
+    path=tmp_path/'new.jpg'
+    Image.new('RGB',(100,80),'blue').save(path)
+    info=path.stat()
+    transport.queue.put((151,dict(path=str(path),mtime_ns=info.st_mtime_ns,size=info.st_size),
+                         {'embedding':EMBED_VERSION}))
+    wait_until(lambda:151 in transport.pending)
+    current=supervisor.store.take(session,True)
+    assert current['id']==transport.pending[151]
+    supervisor.store.finish(current['id'],dict(stages={'embedding':[1]},errors={}))
+    serial,reply,error=transport.results.get(timeout=3)
+    assert serial==151 and not error and reply['key']==current['id']
+    assert supervisor.store.stats(session)['queued']==150
 
 
 def test_prepared_bytes_are_bounded_while_upload_is_blocked(transport_pair,monkeypatch):
@@ -144,7 +170,7 @@ def test_status_explains_preparation_instead_of_empty_server_queue(qtbot,tmp_pat
     panel.update_status(dict(state='ready',queued=0,running=0,upload_queue=61,preparing=3,prepared=0,
                              uploading='preparing',transfer_file='IMG_001.HEIC',cache_bytes=20*1024**3,
                              cache_limit=20*1024**3,cache_pending_bytes=0,cache_reusable_bytes=20*1024**3))
-    assert panel.state.text()=='Ожидает подготовку снимков'
+    assert panel.state.text()=='Ожидает подготовку медиа'
     assert panel.job_values['upload_queue'].text()=='61' and panel.job_values['preparing'].text()=='3'
     assert 'автоматически: 20.0 ГБ' in panel.cache_details.text()
     assert panel.transfer_file.toolTip()=='IMG_001.HEIC'
@@ -224,8 +250,10 @@ def test_open_processing_drawer_keeps_report_and_footer_separate(qtbot,tmp_path,
     assert top(window.source_label)>top(panel)+panel.height()-1
     assert top(window.updates_label)>top(window.source_label)+window.source_label.height()-1
     drawer=window.processing_panel
-    assert drawer.geometry().bottom()<window.compact_status.geometry().top()
-    assert window.compact_status.geometry().bottom()<window.centralWidget().height()
+    status=window.compact_status
+    status_top=status.mapTo(window.centralWidget(),QPoint()).y()
+    assert drawer.mapTo(window.centralWidget(),QPoint(0,drawer.height())).y()<=status_top
+    assert status_top+status.height()<=window.centralWidget().height()
     drawer.ensureWidgetVisible(window.pause_button)
     qtbot.wait(20)
     assert drawer.viewport().rect().contains(window.pause_button.mapTo(drawer.viewport(),window.pause_button.rect().center()))

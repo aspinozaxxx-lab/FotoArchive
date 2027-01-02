@@ -56,6 +56,8 @@ def read_startup(cfg, emit, enable_browse, enable_library):
             'assets': 'version,media_kind,user_place,user_latitude,user_longitude,geo_text',
             'app_state': 'key,value', 'people': 'id,name,examples,rejected,cover',
             'stack_exclusions': 'asset_id', 'stack_covers': 'stack_key,asset_id',
+            'collections': 'id,name,revision', 'collection_items': 'collection_id,asset_id',
+            'trash': 'asset_id,token,state',
             'unit_details': 'unit_id,file_version,thumbnail', 'face_units': 'face_id,unit_id',
         }.items():
             catalog.db.execute(f'SELECT {columns} FROM {table} LIMIT 0')

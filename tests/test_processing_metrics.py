@@ -60,11 +60,10 @@ def test_report_numbers_remain_readable_when_drawer_opens(qtbot,tmp_path):
     window.pipeline_label.setText('Подготовка CPU · GPU: лица + описания')
     window.updates_label.setText('Проверка завершена');window.updates_label.show()
     window.show()
-    for theme in ('light','dark'):
-        window.apply_theme(theme,save=False)
+    for width in (1482,1200):
         for height in (972,800):
             window.processing_toggle.setChecked(False)
-            window.resize(1482,height)
+            window.resize(width,height)
             QApplication.processEvents()
             window.processing_toggle.setChecked(True)
             QApplication.processEvents()

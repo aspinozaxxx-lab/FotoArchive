@@ -14,6 +14,8 @@ class SearchHistory:
             'unit_id','face_ids','excluded_faces','people','people_mode')}|{'presentation':options},sort_keys=True)
 
     def get(self,command):
+        if (command.get('filters') or {}).get('collection_id'):
+            return None  # Membership can change independently of the search worker.
         key = self.key(command)
         session = self.sessions.get(key) if command.get('refresh_anchor') else None
         if session:

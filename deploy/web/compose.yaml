@@ -1,0 +1,45 @@
+name: fotoarchive
+services:
+  web:
+    image: fotoarchive-web:local
+    build:
+      context: ../..
+      dockerfile: deploy/web/Dockerfile
+    user: "${APP_UID:?}:${APP_GID:?}"
+    init: true
+    restart: unless-stopped
+    environment:
+      FOTOARCHIVE_SOURCE_ROOT: "${SOURCE_ROOT:?}"
+      FOTOARCHIVE_SOURCE_DATA: "${SOURCE_DATA:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    cpus: 2
+    cpu_shares: 256
+    blkio_config:
+      weight: 150
+    mem_limit: 4g
+    memswap_limit: 4g
+    stop_grace_period: 60s
+    pids_limit: 256
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=512m
+    ports:
+      - "${LAN_IP:?}:8743:8743"
+    volumes:
+      - type: bind
+        source: ${LIBRARY_ROOT:?}
+        target: /photos
+        read_only: true
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${ARCHIVE_DIR:?}/data
+        target: /data
+        bind: {create_host_path: false}
+      - type: bind
+        source: ${ARCHIVE_DIR:?}/web
+        target: /config
+        read_only: true
+        bind: {create_host_path: false}
+    logging:
+      options: {max-size: "5m", max-file: "2"}

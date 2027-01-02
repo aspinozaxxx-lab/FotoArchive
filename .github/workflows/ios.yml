@@ -1,0 +1,36 @@
+name: FotoArchive iOS
+on:
+  push:
+    paths:
+      - 'ios/**'
+      - '.github/workflows/ios.yml'
+permissions:
+  contents: read
+concurrency:
+  group: ios-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  iphone:
+    runs-on: macos-latest
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install loopback server dependencies
+        run: python3 -m pip install -q -r requirements-web.txt requests pmtiles pillow pillow-heif numpy av
+      - name: Build, test and launch
+        env:
+          FA_INTEGRATION: '1'
+        working-directory: ios
+        run: bash test.sh
+      - name: Save simulator screenshots with synthetic data only
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: FotoArchiveScreens
+          path: ${{ runner.temp }}/FotoArchive*.png
+          retention-days: 2

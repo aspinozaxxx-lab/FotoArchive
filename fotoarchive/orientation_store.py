@@ -151,7 +151,9 @@ class OrientationStore:
         if self.db.execute("SELECT 1 FROM rotation_edits WHERE batch_id=? AND status IN ('queued','prepared','indexing','undo_queued','undo_prepared','undo_indexing')",(batch_id,)).fetchone():
             raise ValueError('Сначала дождитесь завершения партии или отмените ожидающие повороты')
         with self.db:
-            count = self.db.execute("UPDATE rotation_edits SET status='undo_queued',error=NULL WHERE batch_id=? AND status='done'", (batch_id,)).rowcount
+            count = self.db.execute("""UPDATE rotation_edits SET status='undo_queued',error=NULL
+                WHERE batch_id=? AND status='done' AND asset_id IN
+                    (SELECT id FROM assets WHERE present=1)""", (batch_id,)).rowcount
         if count:
             self.catalog.set_state('orientation_apply_paused', False)
         return count

@@ -1,0 +1,16 @@
+**
+!requirements-web.txt
+!deploy/
+!deploy/web/
+!deploy/web/requirements.txt
+!fotoarchive/
+!fotoarchive/*.py
+!fotoarchive/assets/
+!fotoarchive/assets/map/
+!fotoarchive/assets/map/**
+!webapp/
+!webapp/*.py
+!webapp/*.js
+!webapp/*.html
+!webapp/*.css
+!webapp/*.svg

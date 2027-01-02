@@ -60,6 +60,20 @@ def test_saved_composite_depth_compression_exif_orientation_and_integrity(tmp_pa
     assert sha256(path) == before
 
 
+def test_large_rgb_composite_memory_fallback(tmp_path,monkeypatch):
+    def over_budget(*args,**kwargs):
+        raise ValueError('Peak allocation exceeds the test limit')
+    monkeypatch.setattr(PSDImage,'topil',over_budget)
+    path = make_psd(tmp_path/'large.psd', depth=8)
+    before = sha256(path)
+    meta, image = read_media(path)
+    assert image.size==(24,32) and image.getpixel((4,4))==(64,128,192)
+    assert meta['captured_at']=='2007-02-10T12:30:45'
+    assert sha256(path)==before
+    with pytest.raises(ValueError,match='Peak allocation'):
+        read_media(make_psd(tmp_path/'other.psd',depth=16))
+
+
 def test_psb_uses_64_bit_layer_length(tmp_path):
     path = make_psd(tmp_path/'photo.psb', version=2)
     assert open_rgb(path).getpixel((10, 10)) == (64, 128, 192)

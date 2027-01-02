@@ -1,0 +1,10 @@
+xcuserdata/
+*.xcuserstate
+.DS_Store
+DerivedData/
+Local.xcconfig
+*.mobileprovision
+*.p12
+.build/
+FotoArchiveTests/Fixture.json
+FotoArchiveUITests/Fixture.json

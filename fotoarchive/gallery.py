@@ -37,7 +37,9 @@ class PhotoModel(QAbstractListModel):
         self.cache = OrderedDict()
         self.failed = OrderedDict()
         self.geometry = {}
+        self.identities = {}
         self.hover_thumbnail = None
+        self.live_frame = None
         self.requested = set()
         self.pool = QThreadPool(self)
         self.pool.setMaxThreadCount(3)
@@ -47,22 +49,25 @@ class PhotoModel(QAbstractListModel):
     def set_items(self, items):
         self.reset_result(items, len(items), False)
 
-    def reset_result(self, items, total, has_more, offset=0, loaded_count=0, geometry_prefix=None, layout_geometry=None):
+    def reset_result(self, items, total, has_more, offset=0, loaded_count=0, geometry_prefix=None, layout_geometry=None, layout_ids=None):
         self.pool.clear()
         self.requested.clear()
         self.failed.clear()
         self.beginResetModel()
         self.blocks.clear()
+        self.identities = dict(enumerate(layout_ids or ()))
         self.geometry = {row: size for row, size in self.geometry.items()
                          if geometry_prefix is not None and row < geometry_prefix}
         if layout_geometry is not None:
             self.geometry = dict(enumerate(layout_geometry))
         self.hover_thumbnail = None
+        self.live_frame = None
         self.pending.clear()
         self.count = min(total, max(offset + len(items), loaded_count))
         self.known_total, self.has_more = total, has_more
         if items:
             self.blocks[offset] = items
+            self.remember_ids(offset,items)
             self.geometry.update((offset+i,(a.get('width',4),a.get('height',3))) for i,a in enumerate(items))
         self.endResetModel()
         self.countChanged.emit()
@@ -84,7 +89,12 @@ class PhotoModel(QAbstractListModel):
         if self.canFetchMore(parent):
             self.request_page(self.count)
 
-    def accept_page(self, offset, items, total, has_more, layout_geometry=None):
+    def remember_ids(self, offset, items):
+        for i, asset in enumerate(items,offset):
+            if 'id' in asset and 'version' in asset:
+                self.identities[i] = (asset['id'],asset['version'])
+
+    def accept_page(self, offset, items, total, has_more, layout_geometry=None, layout_ids=None):
         self.pending.discard(offset)
         self.known_total, self.has_more = total, has_more
         new_count = max(self.count, offset + len(items))
@@ -93,6 +103,9 @@ class PhotoModel(QAbstractListModel):
         # RowsInserted can synchronously ask the delegate for cell sizes. Make
         # dimensions and records available before publishing the new row count.
         self.blocks[offset] = items
+        if layout_ids is not None:
+            self.identities.update(enumerate(layout_ids))
+        self.remember_ids(offset,items)
         self.geometry.update((offset+i,(a.get('width',4),a.get('height',3))) for i,a in enumerate(items))
         if new_count > self.count:
             self.beginInsertRows(QModelIndex(), self.count, new_count - 1)
@@ -112,6 +125,7 @@ class PhotoModel(QAbstractListModel):
         self.known_total, self.has_more = total, has_more
         if regroup:
             self.blocks.clear()
+            self.identities.clear()
             self.pending.clear()
             if self.count > total:
                 self.beginRemoveRows(QModelIndex(), total, self.count - 1)
@@ -158,7 +172,7 @@ class PhotoModel(QAbstractListModel):
             except ValueError:
                 date = 'Дата неизвестна'
             stack = f"\nВ стопке совпало: {asset['stack_count']} из {asset.get('stack_total',asset['stack_count'])}. Нажмите число, чтобы раскрыть." if asset.get('stack_count',0)>1 else ''
-            video = ''
+            video = '\nLive Photo' if asset.get('live_id') else ''
             if asset.get('media_kind') == 'video':
                 from .video import timestamp_text, search_coverage_text
                 moments = asset.get('matched_moments',[])
@@ -167,6 +181,8 @@ class PhotoModel(QAbstractListModel):
                 video += '\n'+search_coverage_text(asset)
             return asset.get('filename','') + '\n' + date + '\n' + asset.get('relative_path','') + stack + video
         if role == self.PixmapRole:
+            if self.live_frame and self.live_frame[0] == asset.get('live_id'):
+                return self.live_frame[1]
             key = str(asset.get("thumbnail") or "")
             if self.hover_thumbnail and self.hover_thumbnail[0] == asset['id']:
                 if self.hover_thumbnail[1] not in self.failed:

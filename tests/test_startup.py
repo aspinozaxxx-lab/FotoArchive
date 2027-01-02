@@ -17,6 +17,37 @@ from fotoarchive.startup import read_startup
 from test_browse_reader import sample_catalog, stop
 
 
+def test_slow_progress_reader_does_not_block_dispatch_or_replace_new_inventory(tmp_path,monkeypatch):
+    from fotoarchive.engine import ProgressReader
+    from fotoarchive.inventory import SourceInventory
+    cfg=Settings(data_dir=tmp_path/'data',root=tmp_path/'photos')
+    catalog=Catalog(cfg)
+    catalog.set_state('startup_status',dict(stats={'total':5}))
+    catalog.set_state('source_inventory',dict(total=5,completed_at=100))
+    inventory=SourceInventory(catalog)
+    shutdown,entered,release=Event(),Event(),Event()
+    progress=ProgressReader(catalog,shutdown)
+    def counts(db, cfg):
+        entered.set()
+        assert release.wait(5)
+        return {'scanned':5,'registered':5}
+    monkeypatch.setattr(SourceInventory,'counts',staticmethod(counts))
+    try:
+        assert progress.snapshot(inventory)[0]['total']==5
+        assert entered.wait(3)
+        catalog.set_state('source_inventory',dict(total=7,completed_at=200))
+        inventory.saved=catalog.state('source_inventory')
+        assert progress.snapshot(inventory)[1]['total']==7
+        release.set()
+        progress.pending.result(timeout=3)
+        assert progress.snapshot(inventory)[1]['counts']=={}
+    finally:
+        release.set()
+        shutdown.set()
+        progress.close()
+        catalog.close()
+
+
 @pytest.mark.parametrize('paused', [True, False])
 @pytest.mark.parametrize('saved_inventory', [True, False])
 def test_worker_restart_never_scans_sources_even_after_decoder_upgrade_or_delay(

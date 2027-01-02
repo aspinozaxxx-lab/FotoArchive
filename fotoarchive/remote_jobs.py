@@ -11,9 +11,18 @@ from .remote_client import Transport
 from .remote_protocol import MAX_PENDING
 
 
-def claim_bundle(catalog, excluded=()):
+def claim_bundle(catalog, excluded=(), search_only=False):
     db = catalog.db
+    from .video_archive import claim
+    video = None if search_only else claim(catalog, excluded=excluded)
+    if video:
+        from .video_people import people_snapshot, transport_people
+        asset, job = video
+        asset['video_people'] = transport_people(people_snapshot(catalog))
+        return asset, [job]
     skip = ' AND a.id NOT IN ('+','.join('?' for _ in excluded)+')' if excluded else ''
+    if search_only:
+        skip += " AND a.media_kind='photo'"
     # One ordered index seek per stage avoids sorting the entire archive for
     # every input. The separate asset/status index makes overlap checks cheap
     # even when thousands of remote jobs are already reserved.
@@ -21,9 +30,11 @@ def claim_bundle(catalog, excluded=()):
     sql='''SELECT j.asset_id FROM jobs j INDEXED BY jobs_ready JOIN assets a ON a.id=j.asset_id
         WHERE j.status='pending' AND j.stage=? AND j.file_version=a.version
         AND a.present=1 AND a.metadata_ready=1
+        AND (a.media_kind<>'video' OR j.stage='location' OR NOT EXISTS(
+            SELECT 1 FROM jobs v WHERE v.asset_id=a.id AND v.stage='video'))
         AND NOT EXISTS(SELECT 1 FROM jobs busy WHERE busy.asset_id=a.id AND busy.status='running')'''+skip+'''
         ORDER BY j.asset_id DESC LIMIT 1'''
-    for stage in ('embedding','faces','caption','location'):
+    for stage in (('embedding',) if search_only else ('embedding','faces','caption','location')):
         row=db.execute(sql,[stage,*excluded]).fetchone()
         if row:
             candidates.append(row[0])
@@ -32,7 +43,9 @@ def claim_bundle(catalog, excluded=()):
     asset = catalog.get(max(candidates))
     jobs = []
     with db:
-        if asset['media_kind']=='video':
+        if search_only:
+            jobs = [dict(db.execute("SELECT asset_id,stage,file_version,model_version FROM jobs WHERE asset_id=? AND stage='embedding'",(asset['id'],)).fetchone())]
+        elif asset['media_kind']=='video' and not db.execute("SELECT 1 FROM jobs WHERE asset_id=? AND stage='video'", (asset['id'],)).fetchone():
             unit = db.execute('''SELECT u.id,u.timestamp_ms FROM units u JOIN unit_jobs j ON j.unit_id=u.id
                 WHERE u.asset_id=? AND j.file_version=? AND j.status='pending'
                 ORDER BY u.timestamp_ms LIMIT 1''',(asset['id'],asset['version'])).fetchone()
@@ -45,7 +58,7 @@ def claim_bundle(catalog, excluded=()):
             if location:
                 jobs.append(dict(location))
         else:
-            jobs = [dict(row) for row in db.execute("SELECT asset_id,stage,file_version,model_version FROM jobs WHERE asset_id=? AND status='pending' AND stage IN ('embedding','faces','caption','location')",(asset['id'],))]
+            jobs = [dict(row) for row in db.execute("SELECT asset_id,stage,file_version,model_version FROM jobs WHERE asset_id=? AND status='pending' AND stage IN ('embedding','faces','caption','location') AND (?<>'video' OR stage='location')",(asset['id'],asset['media_kind']))]
         for job in jobs:
             db.execute("UPDATE jobs SET status='running',attempts=attempts+1 WHERE asset_id=? AND stage=?",(asset['id'],job['stage']))
     return asset,jobs
@@ -80,6 +93,8 @@ class RemoteJobs:
     def __init__(self, engine, alive):
         self.engine, self.catalog = engine, engine.catalog
         self.pending = {}
+        self.search_serials = set()
+        self.search_only = False
         self.excluded = {}
         self.serial = 0
         self.retry_at = 0
@@ -93,8 +108,36 @@ class RemoteJobs:
 
     def set_active(self, value):
         self.transport.active = value
+        # A lease can disappear while photos are in flight. Let this PC
+        # finish them, and acknowledge late replies without committing twice.
+        if value and self.search_serials and self.engine.cfg.local_enabled and self.server_busy():
+            self.catalog.requeue_jobs([job for serial in self.search_serials
+                                       for job in self.pending.pop(serial)[1]])
+            self.search_serials.clear()
 
-    def fill(self):
+    def server_busy(self):
+        return (not self.transport.connected.is_set() or
+                self.transport.stats.get('state') in ('waiting_training','gpu_unavailable','retrying'))
+
+    @property
+    def search_pending(self):
+        return bool(self.search_serials)
+
+    def fill(self, search_only=False):
+        if self.search_only != search_only:
+            self.search_only = self.transport.search_only = search_only
+            self.next_fill = 0
+            if search_only:
+                # Return unsent background work to SQLite. Uploaded work stays
+                # tracked and resumes in the same lease after the import.
+                while True:
+                    try:
+                        serial, _, _ = self.transport.queue.get_nowait()
+                    except queue.Empty:
+                        break
+                    bundle = self.pending.pop(serial,None)
+                    if bundle:
+                        self.catalog.requeue_jobs(bundle[1])
         if not self.engine.cfg.remote_enabled or not self.transport.active or not self.transport.connected.is_set() or time.monotonic()<max(self.retry_at,self.next_fill):
             return
         now = time.monotonic()
@@ -103,15 +146,21 @@ class RemoteJobs:
         # bounding both coordinator latency and prepared metadata in memory.
         deadline = time.monotonic()+.015
         slots = min(16,MAX_PENDING-len(self.pending),self.transport.queue.maxsize-self.transport.queue.qsize())
+        if search_only:
+            if self.engine.cfg.local_enabled and self.server_busy():
+                return
+            slots = min(slots, (16 if self.engine.cfg.local_enabled else 64)-len(self.search_serials))
         for _ in range(slots):
             if time.monotonic()>=deadline:
                 break
-            bundle = claim_bundle(self.catalog,self.excluded)
+            bundle = claim_bundle(self.catalog,self.excluded,search_only)
             if not bundle:
-                self.next_fill = time.monotonic()+3
+                self.next_fill = time.monotonic()+(.1 if search_only else 3)
                 break
             asset,jobs = bundle
             self.serial += 1
+            if search_only:
+                self.search_serials.add(self.serial)
             self.pending[self.serial] = bundle
             self.transport.queue.put_nowait((self.serial,asset,{job['stage']:job['model_version'] for job in jobs}))
 
@@ -126,7 +175,10 @@ class RemoteJobs:
             except queue.Empty:
                 break
             bundle = self.pending.pop(serial,None)
+            self.search_serials.discard(serial)
             if not bundle:
+                if result and result.get('key'):
+                    self.transport.acknowledge(result['key'],'discarded')
                 continue
             asset,jobs = bundle
             receipt = 'saved'
@@ -153,12 +205,22 @@ class RemoteJobs:
                     stage = job['stage']
                     if stage not in result['stages']:
                         receipt = 'partial'
-                        self.catalog.requeue_jobs([job])
-                        self.defer(asset['id'])
-                        self.engine.metrics.record(job,result.get('errors',{}).get(stage,'Неполный результат'),'remote')
+                        message = result.get('errors',{}).get(stage,'Неполный результат')
+                        if stage=='video' and job.get('attempts',0)>=1:
+                            self.catalog.finish_job(job,result.get('elapsed',0),message,source='remote')
+                        else:
+                            self.catalog.requeue_jobs([job])
+                            self.defer(asset['id'])
+                            self.engine.metrics.record(job,message,'remote')
                         continue
                     value = result['stages'][stage]
-                    if stage=='embedding':
+                    if stage=='video':
+                        from .video_jobs import decode_result
+                        from .video_archive import complete
+                        if not complete(self.catalog,job,decode_result(value)):
+                            receipt = 'discarded'
+                            continue
+                    elif stage=='embedding':
                         self.catalog.complete_embedding(job,vector(value,768))
                     elif stage=='faces':
                         self.catalog.complete_faces(job,decode_faces(value))
@@ -179,7 +241,10 @@ class RemoteJobs:
                     completed += 1
             except Exception as exc:
                 receipt = 'discarded'
-                self.catalog.requeue_jobs(jobs)
+                if len(jobs)==1 and jobs[0]['stage']=='video' and jobs[0].get('attempts',0)>=1:
+                    self.catalog.finish_job(jobs[0],0,str(exc),source='remote')
+                else:
+                    self.catalog.requeue_jobs(jobs)
                 # One changed/unreadable input must not stop refilling the
                 # entire server for a minute. Network retries live in Transport.
                 self.defer(asset['id'])
@@ -206,3 +271,4 @@ class RemoteJobs:
         # disabling the server or closing the application.
         self.catalog.requeue_jobs([job for _,jobs in self.pending.values() for job in jobs])
         self.pending.clear()
+        self.search_serials.clear()
