@@ -2,6 +2,7 @@
 from collections import OrderedDict
 import json
 import os
+from pathlib import Path
 import sqlite3
 
 import numpy as np
@@ -12,6 +13,22 @@ from fotoarchive.config import EMBED_VERSION, FACE_VERSION
 from fotoarchive.live_photos import display_sql, searchable_pairs
 from .snapshot import TABLES, signature, terms
 from . import grid
+
+
+def vector_budget():
+    """Keep enough space for the model, active requests and the rest of the host."""
+    mib = 1024**2
+    try:
+        info = Path('/proc/meminfo').read_text().split('MemAvailable:')[1].split()
+        budget = min(1024*mib, int(info[0])*1024 - 640*mib)
+        group = Path('/sys/fs/cgroup')
+        limit = (group/'memory.max').read_text().strip()
+        if limit != 'max':
+            stats = dict(line.split() for line in (group/'memory.stat').read_text().splitlines())
+            budget = min(budget, int(limit) - int(stats['anon']) - 768*mib)
+        return max(0, budget)
+    except (OSError, ValueError, IndexError, KeyError):
+        return 0
 
 
 class Matrix:
@@ -68,6 +85,20 @@ class PortableIndex:
         self.db.close()
         self.results.clear()
         self.tables.clear()
+
+    def warm_vectors(self):
+        # A cold exact scan otherwise faults nearly a GiB back from the HDD.
+        # Preserve float32 precision. On smaller hosts keep the read-only mmap.
+        remaining = vector_budget()
+        for name in ('photos', 'places', 'video_descriptions'):
+            table = self.tables[name]
+            array = table.vectors
+            if isinstance(array, np.memmap) and 0 < array.nbytes <= remaining:
+                try:
+                    table.vectors = np.array(array, copy=True)
+                except MemoryError:
+                    break
+                remaining -= array.nbytes
 
     def _allowed(self, filters):
         db = self.catalog.db

@@ -226,6 +226,7 @@ class Library:
         self.cfg = cfg
         self.views = self.encoder = self.index = None
         self.searches = OrderedDict()
+        self.text_vectors = OrderedDict()
         self.facets = None
         self.inbox = None
 
@@ -238,6 +239,7 @@ class Library:
         for sess in self.searches.values():
             sess.catalog.close()
         self.searches.clear()
+        self.text_vectors.clear()
         if self.index:
             self.index.close()
         if self.views:
@@ -262,6 +264,24 @@ class Library:
                 candidate = Embedder(self.cfg, provider='CPUExecutionProvider')
             candidate.text('фотография')
             self.encoder = candidate
+
+    def text_vector(self, query):
+        key = query.strip().lower()
+        if key not in self.text_vectors:
+            if self.encoder is None:
+                self.warm_search()
+            self.text_vectors[key] = self.encoder.text(query)
+            if len(self.text_vectors) > 64:
+                self.text_vectors.popitem(last=False)
+        self.text_vectors.move_to_end(key)
+        return self.text_vectors[key]
+
+    def prepare_search(self):
+        self.warm_search()
+        if os.environ.get('FOTOARCHIVE_SEARCH') == 'portable' and grid.indexed(self.open()):
+            from . import ranked
+            ranked.order_book(self.open())
+            self.index.warm_vectors()
 
     def filtered(self,data,hidden=None):
         if hidden is None:
@@ -342,9 +362,7 @@ class Library:
             if vector is None:
                 raise ValueError('embedding')
         else:
-            if self.encoder is None:
-                self.warm_search()
-            vector = self.encoder.text(query)
+            vector = self.text_vector(query)
         reader = Catalog.open_reader(self.cfg)
         try:
             session = SearchSession(reader,self.index,1,flt,query,vector,[],mode='face' if people or examples else 'semantic',
@@ -379,7 +397,7 @@ class Library:
                 and not (flt.geo_bounds or flt.has_gps or flt.place) and grid.indexed(self.open())):
             from . import ranked
             return ranked.page(self,flt,q,similar,sort,offset,limit,lambda item: project(item,CARD),
-                               timing if timing is not None else {})
+                               timing if timing is not None else {}, moments=data.get('video_moments') is not False)
         if q or similar or people or examples:
             sess = self.ranked(flt,q,similar,people,'any' if data.get('any') else 'all',offset,examples,rejected,sort)
         else:

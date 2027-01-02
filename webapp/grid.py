@@ -151,7 +151,7 @@ class Grid:
         items = [rows[i] for i in ids]
         for item in items:
             aid = item['id']
-            if item['media_kind'] == 'video':
+            if item['media_kind'] == 'video' and data.get('video_moments') is not False:
                 unit = db.execute("""SELECT u.timestamp_ms FROM units u JOIN unit_details d ON d.unit_id=u.id
                     WHERE u.asset_id=? AND d.file_version=? ORDER BY u.timestamp_ms LIMIT 1""",
                     (aid, item['version'])).fetchone()

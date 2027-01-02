@@ -11,7 +11,7 @@ import Stemmer
 from test_fast_grid import unified, catalog
 from webapp.library import Library
 from webapp.portable import Matrix, PortableIndex
-from webapp import grid
+from webapp import grid, portable
 
 
 def search(lib, db, calls):
@@ -56,10 +56,86 @@ def test_search_reuses_metadata_and_preserves_every_order(unified, catalog, monk
                 for start in range(0,expected['total'],3):
                     part = new.page(dict(opts,offset=start,limit=3))
                     assert part['items'] == expected['items'][start:start+3]
-        assert len(calls)==4
+        # Only the filter changes. The model sees the same text every time.
+        assert len(calls)==1
         opts = dict(q='jpg',sort='oldest')
         before = new.page(opts)
         hidden = new.page(opts,frozenset({'2003'}))
         assert hidden['items'] and hidden['total'] < before['total']
         assert all(not item['folder'].startswith('2003') for item in hidden['items'])
         assert new.page(opts) == before
+
+
+@pytest.mark.parametrize('paired', [False, True])
+def test_mobile_and_web_can_share_search_without_losing_moments(unified, catalog, paired):
+    cfg, box = unified
+    with catalog.db as db:
+        db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(body)')
+        if paired:
+            db.execute('INSERT INTO live_cache VALUES (7,2)')
+    with closing(Library(cfg)) as mobile, closing(Library(cfg)) as web:
+        mobile.inbox = web.inbox = box
+        calls = []
+        search(mobile, db, calls)
+        search(web, db, [])
+        seen = []
+        mobile.open().db.set_trace_callback(seen.append)
+        for extra in ({'q':'jpg'}, {'q':'город'}, {'q':'город', 'folder':'2003'},
+                      {'q':'город','media_kind':'video'}, {'similar':2}, {'q':'jpg','folder':'missing'}):
+            for sort in ('relevance','newest','added','oldest','name'):
+                data = dict(extra, sort=sort)
+                expected = web.page(data)
+                seen.clear()
+                got = mobile.page(dict(data, video_moments=False))
+                assert not any('unit_details' in s for s in seen)
+                without = [{k:v for k,v in item.items() if k != 'timestamp_ms'} for item in expected['items']]
+                assert got == dict(expected, items=without)
+                part = mobile.page(dict(data, video_moments=False, offset=1, limit=2))
+                assert part['items'] == without[1:3]
+            assert mobile.page(data) == expected
+        assert len(calls) == 2
+        data = dict(q='город', sort='newest', video_moments=False)
+        hidden = mobile.page(data, frozenset({'2003'}))
+        assert len(mobile.page(data)['items']) > len(hidden['items'])
+        assert all(not i['folder'].startswith('2003') for i in hidden['items'])
+
+
+def test_unfiltered_membership_keeps_filename_only_hits_and_version_checks(unified, catalog):
+    cfg, box = unified
+    with catalog.db as db:
+        db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(body)')
+    with closing(Library(cfg)) as lib:
+        lib.inbox = box
+        search(lib, db, [])
+        matrix = lib.index.tables['photos']
+        matrix.rows = matrix.rows.set_column(1, 'version', pa.array([999]+[1]*8))
+        opts = dict(q='unrelated', sort='newest', video_moments=False)
+        before = lib.page(opts)
+        assert 3 not in {i['id'] for i in before['items']}
+        lib.index._names = lambda text, filters: [(3,1,None)] if text=='extra' else []
+        extra = lib.page(dict(opts, q='extra'))
+        assert 3 in {i['id'] for i in extra['items']}
+        assert lib.page(dict(opts,q='third')) == before
+
+
+def test_preloaded_matrix_obeys_budget_and_keeps_stable_rank(tmp_path, monkeypatch):
+    index = PortableIndex.__new__(PortableIndex)
+    index.tables = {}
+    for name in ('photos','places','video_descriptions','faces'):
+        storage = tmp_path / (name+'.npy')
+        np.save(storage, np.array([[1, 0],[0, 1],[1, 0]], dtype=np.float32))
+        table = index.tables[name] = Matrix.__new__(Matrix)
+        table.vectors = np.load(storage, mmap_mode='r')
+        table.ids = np.arange(3)
+    photo = index.tables['photos']
+    vector = np.array([1,0], dtype=np.float32)
+    expected = photo.rank(vector, None)
+    monkeypatch.setattr(portable, 'vector_budget', lambda: 0)
+    index.warm_vectors()
+    assert isinstance(photo.vectors,np.memmap)
+    monkeypatch.setattr(portable, 'vector_budget', lambda: photo.vectors.nbytes)
+    index.warm_vectors()
+    assert not isinstance(photo.vectors,np.memmap)
+    assert isinstance(index.tables['places'].vectors,np.memmap)
+    assert isinstance(index.tables['faces'].vectors,np.memmap)
+    assert photo.rank(vector,None).tolist() == expected.tolist() == [0,2,1]

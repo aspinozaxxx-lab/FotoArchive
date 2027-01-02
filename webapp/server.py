@@ -404,7 +404,7 @@ def create_app(account,cfg, *, edge=None):
             fn = partial(people.save_person,cfg,await body(request))
         elif action=='navigation':
             if owner and not warming:
-                warming.append(loop.run_in_executor(search,ranked.warm_search))
+                warming.append(loop.run_in_executor(search,ranked.prepare_search))
             pool = navigation
             fn = partial(incoming.navigation, inbox, tree if owner else None)
         elif action=='counts':
