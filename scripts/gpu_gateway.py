@@ -103,11 +103,17 @@ class Bridge:
 
     def start(self, slot, request, stream):
         stage, size, scope = request['stage'], request['size'], request['scope']
+        attempt = request.get('attempt', 0)
         if (slot in self.pending or type(size) is not int or not 0 <= size <= MAX_PACKED
+                or type(attempt) is not int or not 0 <= attempt <= 3
                 or stage not in ('embedding', 'faces', 'location', 'caption', 'video')
                 or not re.fullmatch(r'owner|[a-f0-9]{32}', scope)):
             raise ValueError
         context = dict(origin=scope)
+        if attempt:
+            # A new inference key, but still the same cached media blob.
+            # Network reconnects reuse the key for this exact attempt.
+            context['attempt'] = attempt
         if stage == 'video':
             context.update(model='omni', people=[])
         if stage == 'location':
@@ -166,7 +172,16 @@ class Bridge:
             if stage in output['stages'] and not output.get('errors'):
                 return dict(state='done', value=output['stages'][stage],
                             provider=output.get('providers', {}).get(stage, ''))
-            return dict(state='failed')
+            # Never forward traces, model output, filenames or user data.
+            error = str((output.get('errors') or {}).get(stage,'')).lower()
+            if any(s in error for s in ('timeout','timed out','истекло время')):
+                reason = 'timeout'
+            elif any(s in error for s in ('json','модель не завершила','описани','ответ модели',
+                                          'временные отметки','unterminated','expecting ')):
+                reason = 'model_output'
+            else:
+                reason = 'gpu'
+            return dict(state='failed', reason=reason)
         if op == 'ack':
             receipt = 'saved' if request['saved'] is True else 'discarded'
             call('POST', 'receipts', dict(session=self.session, receipts={key:receipt}))

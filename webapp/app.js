@@ -533,13 +533,15 @@ function dashboard(data){
       }
       const line=el('div','','job'),work=el('div'),names=el('div','','row');
       names.append(el('span',jobNames[job.id]),el('span',fmt(job.done)+' / '+fmt(job.pending)));
-      const bar=el('progress');bar.max=Math.max(1,job.done+job.pending+Number(job.active));bar.value=job.done;
+      const bar=el('progress');bar.max=Math.max(1,job.done+job.pending+job.errors+Number(job.active));bar.value=job.done;
       work.append(names,bar);
       const note=el('div','','row');
       if(job.active)note.append(el('small',job.enabled&&a.enabled?'В работе':'Завершение','working'));
       if(job.recent)note.append(el('small',fmt(job.recent)+' за минуту'));
+      if(job.retrying)note.append(el('small','На повторе · '+fmt(job.retrying),'working'));
       if(job.errors)note.append(el('small','Ошибок · '+fmt(job.errors),'issues'));
       if(note.children.length)work.append(note);
+      for(const issue of job.issues||[])work.append(el('small',issue,'row'));
       line.classList.toggle('paused',!a.enabled||!job.enabled);
       line.append(work,toggle(a,job.id,job.enabled));panel.append(line);
     }

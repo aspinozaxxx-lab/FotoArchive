@@ -8,7 +8,7 @@ from contextlib import closing
 import sqlite3
 
 
-INCOMING = {'imports','preview_jobs','processing_flags','analysis','gpu_inputs','disk_files',
+INCOMING = {'imports','preview_jobs','processing_flags','analysis','gpu_inputs','disk_files','disk_retries',
             'hidden_folders','burst_state','burst_changes','burst_photos','archive_identity',
             'albums','album_members','recycled','receipt_counter','folder_batches'}
 

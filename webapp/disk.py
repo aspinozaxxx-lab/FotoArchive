@@ -12,7 +12,7 @@ from fotoarchive.catalog import Catalog
 from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
 from . import import_stacks
 from .phone import BASE
-from .processing import enabled
+from .processing import enabled, local_failure, RETRY_DELAYS
 
 
 def key(path):
@@ -88,6 +88,7 @@ def publish(box, main, info, motion=None):
                 db.execute('DELETE FROM disk_files WHERE uid=?',(old[0],))
             db.execute('INSERT OR REPLACE INTO disk_files VALUES(?,?,?,?,0)',
                        (part['local'],part['size'],part['mtime'],uid))
+            db.execute('DELETE FROM disk_retries WHERE path=?',(part['local'],))
         db.execute('UPDATE imports SET item=? WHERE id=?',(json.dumps(item),index))
         import_stacks.publish(db, index)
         db.execute('INSERT INTO preview_jobs(id) VALUES(?)',(index,))
@@ -111,9 +112,15 @@ class Scanner:
                 return
             # Retry a previous decoder failure once after a service update.
             # Ready originals and completed analysis are never resubmitted.
+            now = int(time.time())
+            delays = {(path,size,stamp):(attempts,due) for path,size,stamp,attempts,due in
+                      db.execute('SELECT * FROM disk_retries')}
             known = {path:(size,mtime) for path,size,mtime,error in
                      db.execute('SELECT path,size,mtime,error FROM disk_files')
                      if not error or (box.root,path,size,mtime) in self.failed}
+            for (path,size,mtime),(_,due) in delays.items():
+                if not due or due>now:
+                    known[path] = size,mtime
         if owner and self.snapshot is None:
             with closing(Catalog.open_reader(self.cfg)) as catalog:
                 # Also exclude tombstones. An earlier desktop removal must
@@ -165,13 +172,25 @@ class Scanner:
                         files.append(inspect(box,rel,st))
                     except FileNotFoundError:
                         continue
-                    except Exception:
-                        self.failed.add((box.root,rel,st.st_size,st.st_mtime_ns))
+                    except Exception as exc:
+                        key_data = (rel,st.st_size,st.st_mtime_ns)
+                        attempts = delays.get(key_data,(0,0))[0]
+                        transient = local_failure(exc) in ('read','timeout')
+                        if not transient:
+                            self.failed.add((box.root,*key_data))
                         with closing(box._open()) as db:
+                            db.execute('BEGIN IMMEDIATE')
                             db.execute('''INSERT INTO disk_files VALUES(?,?,?,NULL,1)
                                           ON CONFLICT(path) DO UPDATE SET size=excluded.size,mtime=excluded.mtime
                                           WHERE disk_files.error=1''',
-                                       (rel,st.st_size,st.st_mtime_ns))
+                                       key_data)
+                            if transient:
+                                due = int(time.time())+RETRY_DELAYS[attempts] if attempts<len(RETRY_DELAYS) else 0
+                                db.execute('INSERT OR REPLACE INTO disk_retries VALUES(?,?,?,?,?)',
+                                           (*key_data,attempts+1,due))
+                            else:
+                                db.execute('DELETE FROM disk_retries WHERE path=?',(rel,))
+                            db.commit()
                 # A matching name is insufficient to identify a Live pair.
                 motions = {m['live_content_id']:p for p,m in files
                            if p['ext']=='.mov' and m.get('live_content_id')}

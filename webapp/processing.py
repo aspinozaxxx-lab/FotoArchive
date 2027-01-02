@@ -10,7 +10,7 @@ import sqlite3
 import time
 import zlib
 
-from fotoarchive.config import VIDEO_SEGMENT_MS, VIDEO_VERSION
+from fotoarchive.config import VIDEO_PIXEL_BUDGET, VIDEO_SAMPLE_MS, VIDEO_SEGMENT_MS, VIDEO_VERSION
 from fotoarchive.remote_protocol import digest, pack
 from fotoarchive.remote_store import VERSIONS
 from . import grid, import_stacks, imports, phone
@@ -23,6 +23,30 @@ KEY = 'stage=? AND asset=? AND version=? AND model=? AND offset_ms=?'
 # other archives and enabled stages moving, including when one queue is huge.
 TURN = dict(embedding=24, faces=24, caption=24, location=24, video=4)
 LOCAL_RESULT = object()
+RETRY_DELAYS = (60, 300, 1800)
+ISSUES = {
+    'model_output': 'Некорректный ответ модели',
+    'timeout': 'Истекло время ожидания',
+    'gpu': 'Сбой GPU',
+    'read': 'Ошибка чтения',
+    'missing': 'Оригинал недоступен или изменился',
+    'decode': 'Не удалось прочитать медиафайл',
+    'duration': 'Нет видео на нужной отметке',
+    'unknown': 'Обработка не завершена',
+}
+RETRYABLE = {'model_output', 'timeout', 'gpu', 'read', 'missing'}
+
+
+def local_failure(exc):
+    if isinstance(exc, FileNotFoundError):
+        return 'missing'
+    if isinstance(exc, TimeoutError):
+        return 'timeout'
+    if isinstance(exc, OSError) and exc.errno is not None and 0 < exc.errno < 4096:
+        return 'read'
+    if isinstance(exc, ValueError) and str(exc)=='duration':
+        return 'duration'
+    return 'decode'
 
 
 def flags(db):
@@ -85,20 +109,50 @@ def original(cfg,box,job):
     return source,path,path.stat()
 
 
+def segment_end(offset,duration,width,height):
+    # Match the snapshot's boundary for 4K footage, and the receiving
+    # worker's cumulative decoded pixel limit for new uploads.
+    frames = max(1,VIDEO_PIXEL_BUDGET//max(1,(width or 0)*(height or 0)))
+    return min(duration,offset+min(VIDEO_SEGMENT_MS,frames*VIDEO_SAMPLE_MS))
+
+
+def snapshot_segment(db,job):
+    _,aid,version,model,offset = job
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='video_segments'").fetchone():
+        return None
+    row = db.execute("""SELECT u.id,s.end_ms,a.duration_ms,a.width,a.height,s.base_json
+          FROM units u JOIN assets a ON a.id=u.asset_id
+          JOIN unit_jobs j ON j.unit_id=u.id AND j.stage='video'
+          JOIN video_segments s ON s.unit_id=u.id
+          JOIN video_caption_vectors c ON c.unit_id=u.id AND c.file_version=j.file_version
+          WHERE u.asset_id=? AND u.kind='segment' AND u.timestamp_ms=? AND j.status='done'
+          AND a.version=? AND j.file_version=a.version AND j.model_version=? AND c.model_version=?
+          AND length(c.vector)>0 AND json_valid(s.base_json)""",
+          (aid,offset,version,model,MODELS['embedding'])).fetchone()
+    if row:
+        uid,end,duration,width,height,base = row
+        caption = json.loads(base)
+        if (duration and duration>offset and end==segment_end(offset,duration,width,height)
+                and isinstance(caption,dict) and isinstance(caption.get('description'),str)
+                and caption['description'].strip()):
+            return dict(snapshot_unit=uid,caption=caption),end if end<duration else None
+
+
 def material(cfg, source, path, job):
     """No paths, names, credentials or EXIF in the outbound media."""
     stage, aid, version, _, offset = job
     point, more = '', None
     if stage=='video':
         from fotoarchive.video_content import decode_segment
-        duration = source.get('details',aid,version).get('duration_ms') or 0
+        info = source.get('details',aid,version)
+        duration = info.get('duration_ms') or 0
         if not duration:
             import av
             with av.open(str(path)) as clip:
                 duration = (clip.duration or 0)//1000
         if duration<=offset:
             raise ValueError('duration')
-        end = min(offset+VIDEO_SEGMENT_MS, duration)
+        end = segment_end(offset,duration,info.get('width'),info.get('height'))
         st = path.stat()
         segment = decode_segment(dict(path=path,size=st.st_size,mtime_ns=st.st_mtime_ns,
                                       video_start_ms=offset,video_end_ms=end))
@@ -129,12 +183,27 @@ def material(cfg, source, path, job):
 
 def dispatch(cfg, user, box, job, client, stopping, slot=0):
     stage, aid, version, model, offset = job
-    source,path,before = original(cfg,box,job)
+    try:
+        source,path,before = original(cfg,box,job)
+    except OSError as exc:
+        save(box,job,None,failed=True,reason=local_failure(exc))
+        return None
     variant = 'segment-v1' if stage=='video' else 'still-2048-v1'
     key = (aid,version,variant,offset,before.st_size,before.st_mtime_ns)
     stored = None
-    if stage!='location':
-        with closing(box._open()) as db:
+    with closing(box._open()) as db:
+        row = db.execute('SELECT attempts,state FROM analysis WHERE '+KEY,job).fetchone()
+        if row and row[1] not in ('pending','retry'):
+            return None
+        attempt = row[0] if row else 0
+        if stage=='video' and aid<phone.BASE and box.unified and user.owner:
+            restored = snapshot_segment(db,job)
+            if restored:
+                if stopping() or not enabled(db,stage):
+                    return None
+                save(box,job,*restored)
+                return LOCAL_RESULT
+        if stage!='location':
             stored = db.execute("""SELECT blob,more_ms FROM gpu_inputs
                 WHERE asset=? AND version=? AND variant=? AND offset_ms=? AND size=? AND mtime_ns=?""",key).fetchone()
     data,location,cached = b'', '',False
@@ -146,12 +215,12 @@ def dispatch(cfg, user, box, job, client, stopping, slot=0):
         # evicted. Identical images with different asset ids also share a blob.
         try:
             data,location,more = material(cfg,source,path,job)
-        except Exception:
-            save(box,job,None,failed=True)
+            after = path.stat()
+            if (after.st_size,after.st_mtime_ns)!=key[-2:] or not os.path.samestat(before,after):
+                raise FileNotFoundError
+        except Exception as exc:
+            save(box,job,None,failed=True,reason=local_failure(exc))
             return None
-        after = path.stat()
-        if (after.st_size,after.st_mtime_ns)!=key[-2:] or not os.path.samestat(before,after):
-            raise FileNotFoundError
         if stage == 'location' and not location:
             # The worker returns this exact result when there is no text to embed.
             with closing(box._open()) as db:
@@ -170,7 +239,7 @@ def dispatch(cfg, user, box, job, client, stopping, slot=0):
         if stopping() or not enabled(db,stage):
             return None
     reply = client.request('start',data,slot=slot,stage=stage,size=len(data),location=location,
-                           scope=user.archive_id,version=model,blob=blob)
+                           scope=user.archive_id,version=model,blob=blob,attempt=attempt)
     if reply['state']!='submitted':
         # In particular, an eviction between HEAD and submit is retried
         # against a fresh cache lookup without acknowledging the job.
@@ -178,15 +247,36 @@ def dispatch(cfg, user, box, job, client, stopping, slot=0):
     return (more,len(data))
 
 
-def save(box, job, value, more=None, failed=False):
+def save(box, job, value, more=None, failed=False, reason='unknown'):
     data = None if failed else zlib.compress(json.dumps(value,ensure_ascii=False,allow_nan=False).encode(),1)
-    state = 'failed' if failed else 'done' if more is None else 'segment'
     with closing(box._open()) as db:
         db.execute('BEGIN IMMEDIATE')
-        changed = db.execute('UPDATE analysis SET state=?,value=? WHERE '+KEY,(state,data,*job))
-        if changed.rowcount:
+        row = db.execute('SELECT attempts,isolated FROM analysis WHERE '+KEY,job).fetchone()
+        if not row:
+            return
+        attempts,isolated = row[:2]
+        due,code = 0,''
+        if failed:
+            code = reason if isinstance(reason,str) and reason in ISSUES else 'unknown'
+            state = 'failed'
+            if code in RETRYABLE and attempts<len(RETRY_DELAYS):
+                state = 'retry'
+                due = int(time.time())+RETRY_DELAYS[attempts]
+            attempts += 1
+        elif isolated and job[0]=='video':
+            # The snapshot already has the other segments. Never walk its
+            # successful tail again. Only the last repair completes the file.
+            more = None
+            remaining = db.execute("""SELECT 1 FROM analysis WHERE stage=? AND asset=? AND version=?
+                AND model=? AND offset_ms<>? AND isolated=1 AND state IN ('failed','retry') LIMIT 1""",job)
+            state = 'segment' if remaining.fetchone() else 'done'
+        else:
+            state = 'done' if more is None else 'segment'
+        db.execute('UPDATE analysis SET state=?,value=?,attempts=?,retry_at=?,error_code=? WHERE '+KEY,
+                   (state,data,attempts,due,code,*job))
+        if state!='retry':
             import_stacks.analyzed(db, job)
-        if changed.rowcount and more is not None and not failed:
+        if more is not None and not failed:
             db.execute('INSERT OR IGNORE INTO analysis(stage,asset,version,model,offset_ms) VALUES(?,?,?,?,?)',
                        (*job[:4],more))
         db.commit()
@@ -223,6 +313,7 @@ class Controller:
         self.stopping = False
         self.seeded = {}
         self.catalog_jobs = []
+        self.repairs = []
 
     def health(self):
         if time.monotonic()-self.checked>=4:
@@ -267,6 +358,26 @@ class Controller:
             AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)
             AND (j.stage='location' OR (a.media_kind='video')=(j.stage='video'))""")
         self.catalog_jobs = [(s,a,v,MODELS[s]) for s,a,v in rows if s in MODELS]
+        # Drive the join from the small error indexes, never from all frames.
+        # A failed legacy video may include many already processed segments.
+        offsets = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE name='unit_jobs'").fetchone():
+            for aid,version,stamp in db.execute("""SELECT u.asset_id,j.file_version,u.timestamp_ms
+                    FROM unit_jobs j CROSS JOIN units u ON u.id=j.unit_id
+                    WHERE j.stage='video' AND j.status='error' AND u.kind='segment'"""):
+                offsets.setdefault((aid,version),set()).add(stamp)
+        repairs = []
+        for stage,aid,version in db.execute(f"""SELECT j.stage,a.id,a.version FROM jobs j INDEXED BY jobs_ready
+                CROSS JOIN {assets} ON a.id=j.asset_id WHERE j.status='error'
+                AND j.file_version=a.version AND a.present=1 AND a.metadata_ready=1
+                AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)"""):
+            if stage not in MODELS:
+                continue
+            stamps = offsets.get((aid,version),()) if stage=='video' else (0,)
+            if stamps:
+                counts[stage,'error'] -= 1
+                repairs.extend((stage,aid,version,MODELS[stage],t) for t in stamps)
+        self.repairs = repairs
         self.baseline = counts
         return counts
 
@@ -281,6 +392,8 @@ class Controller:
             if owner and previous is None:
                 db.executemany('INSERT OR IGNORE INTO analysis(stage,asset,version,model) VALUES(?,?,?,?)',
                                self.catalog_jobs)
+                db.executemany("""INSERT OR IGNORE INTO analysis(stage,asset,version,model,offset_ms,
+                    state,attempts,error_code,isolated) VALUES(?,?,?,?,?,'retry',1,'previous',1)""",self.repairs)
                 db.execute('''DELETE FROM analysis WHERE (asset,version) IN
                             (SELECT asset,version FROM recycled WHERE purged=1)''')
             for stage,model in MODELS.items():
@@ -303,21 +416,42 @@ class Controller:
                 with closing(box._open()) as db:
                     options = flags(db)
                     total = db.execute('SELECT count(*) FROM imports WHERE item IS NOT NULL').fetchone()[0]
-                    waiting,errors = db.execute('SELECT count(*),count(*) FILTER(WHERE failures>0) FROM preview_jobs').fetchone()
+                    waiting,retrying,failed = db.execute("""SELECT count(*),count(*) FILTER(WHERE failures BETWEEN 1 AND 3),
+                            count(*) FILTER(WHERE failures>3) FROM preview_jobs""").fetchone()
                     counts = Counter(base)
                     counts['preview','done'] += max(0,total-waiting)
-                    counts['preview','pending'] = waiting
-                    counts['preview','retry'] = errors
+                    counts['preview','pending'] = waiting-retrying-failed
+                    counts['preview','retry'] = retrying
+                    counts['preview','failed'] = failed
+                    reasons = {k:Counter() for k in STAGES}
+                    reasons['preview']['unknown'] = failed
                     if box.media:
                         added,failed = db.execute("""SELECT count(*) FILTER(WHERE error=0),
                             count(*) FILTER(WHERE error=1) FROM disk_files""").fetchone()
                         counts['disk','done'] = base['metadata','done']+added
                         counts['disk','pending'] = box.scan_pending
-                        counts['disk','failed'] = failed
+                        retrying,exhausted = db.execute("""SELECT count(*) FILTER(WHERE due>0),
+                            count(*) FILTER(WHERE due=0) FROM disk_retries JOIN disk_files USING(path,size,mtime)
+                            WHERE error=1""").fetchone()
+                        counts['disk','failed'] = failed-retrying
+                        counts['disk','retry'] = retrying
+                        reasons['disk']['decode'] = failed-retrying-exhausted
+                        reasons['disk']['read'] = exhausted
                     for stage,model,state,n in db.execute("""SELECT stage,model,state,count(*) FROM analysis
                             WHERE state<>'segment' GROUP BY stage,state,model"""):
-                        if MODELS.get(stage)==model:
+                        if MODELS.get(stage)==model and state not in ('retry','failed'):
                             counts[stage,state] += n
+                    # Several bad segments still represent one video. Keep the
+                    # file on retry until all actionable segments have settled.
+                    for stage,model in MODELS.items():
+                        if counts[stage,'error']:
+                            reasons[stage]['decode' if stage=='video' else 'unknown'] += counts[stage,'error']
+                        for retry,code in db.execute("""SELECT max(state='retry'),min(error_code)
+                                FROM analysis INDEXED BY analysis_status WHERE stage=? AND state IN ('failed','retry')
+                                AND model=? GROUP BY asset,version""",(stage,model)):
+                            counts[stage,'retry' if retry else 'failed'] += 1
+                            if not retry:
+                                reasons[stage][code if code in ISSUES else 'unknown'] += 1
                 stages = []
                 for key in STAGES:
                     if key=='disk' and not box.media:
@@ -325,12 +459,14 @@ class Controller:
                     active = box.rendering if key=='preview' else self.active==(box,key)
                     if key=='disk':
                         active = box.scanning
-                    pending = max(0,counts[key,'pending']-int(active))
+                    pending = max(0,counts[key,'pending']+counts[key,'retry']-int(active))
                     times = box.recent_previews if key=='preview' else self.last.get((box,key),())
                     if key=='disk':
                         times = box.scan_recent
                     stages.append(dict(id=key,enabled=options.get(key,False),done=counts[key,'done'],
-                        pending=pending,active=active,errors=counts[key,'failed']+counts[key,'error']+counts[key,'retry'],
+                        pending=pending,active=active,errors=counts[key,'failed']+counts[key,'error'],
+                        retrying=counts[key,'retry'],
+                        issues=[f'{ISSUES[code]} · {n}' for code,n in reasons[key].most_common() if n],
                         recent=sum(t>time.monotonic()-60 for t in times)))
                 users.append(dict(name=user.name,enabled=options['all'],stages=stages,
                     photos=info['photos'],videos=info['videos'],original_bytes=info['original_bytes'],
@@ -355,9 +491,17 @@ class Controller:
                         continue
                     self.sync(box,user.owner)
                     for stage in stages:
+                        limit = TURN[stage] if grouped else 1
+                        # Reserve at least half the normal turn for new work.
                         rows = db.execute("""SELECT stage,asset,version,model,offset_ms FROM analysis
+                            WHERE stage=? AND state='retry' AND model=? AND retry_at<=?
+                            ORDER BY retry_at,asset DESC,offset_ms LIMIT ?""",
+                            (stage,MODELS[stage],int(time.time()),limit)).fetchall()
+                        fresh = db.execute("""SELECT stage,asset,version,model,offset_ms FROM analysis
                             WHERE stage=? AND state='pending' AND model=? ORDER BY asset DESC LIMIT ?""",
-                            (stage, MODELS[stage], TURN[stage] if grouped else 1)).fetchall()
+                            (stage, MODELS[stage], limit)).fetchall()
+                        rows = rows[:max((limit+1)//2,limit-len(fresh))]
+                        rows += fresh[:limit-len(rows)]
                         if rows:
                             jobs = [tuple(row) for row in rows]
                             candidates.append((user, box, jobs if grouped else jobs[0]))
@@ -398,11 +542,7 @@ class Controller:
                             waiting.clear()
                             break
                     job = waiting.popleft()
-                    try:
-                        submitted = dispatch(self.cfg, user, box, job, client, lambda:self.stopping, slot=free[0])
-                    except FileNotFoundError:
-                        save(box, job, None, failed=True)
-                        continue
+                    submitted = dispatch(self.cfg, user, box, job, client, lambda:self.stopping, slot=free[0])
                     if submitted is LOCAL_RESULT:
                         self.completed(box, stage)
                     elif submitted is not None:
@@ -417,7 +557,7 @@ class Controller:
                 state = result['state']
                 if state in ('done','failed'):
                     ok = state=='done'
-                    save(box,job,result.get('value'),more,failed=not ok)
+                    save(box,job,result.get('value'),more,failed=not ok,reason=result.get('reason','gpu'))
                     if ok:
                         self.completed(box,stage)
                     if client.request('ack', saved=ok, slot=slot)['state'] != 'ok':

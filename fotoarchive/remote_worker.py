@@ -65,6 +65,29 @@ class CudaVision(VisionLanguage):
         raise TimeoutError('CUDA model startup timed out')
 
 
+def photo_caption(vision, image_data, attempt):
+    if not attempt:
+        value = vision.describe(image_data=image_data)
+    else:
+        # A deterministic model can repeat the same truncation indefinitely.
+        # Reduce requested detail on each retry and allow room for closing JSON.
+        schema = dict(type='object',properties=dict(description=dict(type='string')))
+        for field in ('objects','actions','uncertainties'):
+            schema['properties'][field] = dict(type='array',items=dict(type='string'))
+        schema.update(required=list(schema['properties']),additionalProperties=False)
+        limit = (6,3,1)[min(3,attempt)-1]
+        prompt = (f'Кратко опиши фото на русском языке. В description одно предложение до {limit*5} слов. '
+                  f'В каждом списке до {limit} коротких фраз. objects — видимые предметы, actions — действия, '
+                  'uncertainties — сомнения. Если данных нет, верни пустой список. '
+                  'Не угадывай имена, место и время. Не повторяй текст.')
+        value = vision.complete(prompt,schema,max_tokens=1024,image_data=image_data)
+    if (not isinstance(value,dict) or not isinstance(value.get('description'),str)
+            or not value['description'].strip() or any(not isinstance(value.get(k),list)
+            or any(not isinstance(x,str) for x in value[k]) for k in ('objects','actions','uncertainties'))):
+        raise ValueError('Некорректное описание фотографии')
+    return value
+
+
 def prepare_photo_input(job, embedder):
     raw = unpack(Path(job['blob']).read_bytes())
     with Image.open(io.BytesIO(raw)) as source:
@@ -173,15 +196,16 @@ def main():
                         evidence = {}
                         def describe_video(data, labelled, bindings, batches):
                             value = video_owner.run(dict(blob=job['blob'], model=model_name,
+                                attempt=job['context'].get('attempt',0),
                                 people=job['context'].get('people', []),
                                 faces=[[dict(box=f['box'], vector=f['vector'].tolist()) for f in batch] for batch in batches]))
                             evidence.update(value.get('gpu_proof', {}))
                             return value['caption']
                         value = analyze(data, embedder, faces, describe_video, job['context'].get('people', []))
                         from .video_caption import structure_narrative,needs_translation,caption_vector
-                        if model_name=='internvideo' or needs_translation(value['caption']):
+                        if 'narrative' in value['caption'] or needs_translation(value['caption']):
                             vision = vision or CudaVision(cfg)
-                            source = value['caption']['narrative'] if model_name=='internvideo' else json.dumps(value['caption'],ensure_ascii=False)
+                            source = value['caption'].get('narrative') or json.dumps(value['caption'],ensure_ascii=False)
                             value['caption'] = structure_narrative(vision,source,data.metadata,data.has_audio and model_name=='omni')
                         value['text_vector']=caption_vector(embedder,value['caption']).tolist()
                         value.update(model=('MiniCPM-o 4.5:'+VIDEO_OMNI_REV if model_name=='omni' else 'InternVideo2.5:'+VIDEO_INTERN_REV),
@@ -225,7 +249,7 @@ def main():
                         preview.thumbnail((1008,1008),Image.Resampling.LANCZOS)
                         stream = io.BytesIO()
                         preview.save(stream,format='JPEG',quality=90)
-                        output['stages'][stage] = vision.describe(image_data=stream.getvalue())
+                        output['stages'][stage] = photo_caption(vision,stream.getvalue(),job['context'].get('attempt',0))
                         output['providers'][stage] = 'CUDA (all layers + vision projector)'
                     elif stage=='location':
                         location = job['context']['location']

@@ -284,6 +284,9 @@ class PhoneInbox:
                             CREATE TABLE IF NOT EXISTS disk_files(
                                 path TEXT PRIMARY KEY, size INTEGER NOT NULL,
                                 mtime INTEGER NOT NULL, uid TEXT, error INTEGER NOT NULL);
+                            CREATE TABLE IF NOT EXISTS disk_retries(
+                                path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL,
+                                attempts INTEGER NOT NULL, due INTEGER NOT NULL);
                             CREATE INDEX IF NOT EXISTS phone_taken ON imports(
                                 coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),''),
                                 id) WHERE item IS NOT NULL;
@@ -293,6 +296,17 @@ class PhoneInbox:
                                 json_extract(item,'$.media_kind'),json_extract(spec,'$.parts.main.size'),
                                 json_extract(spec,'$.parts.motion.size')) WHERE item IS NOT NULL;
                         ''')
+                        # The presence of attempts is the migration marker. Commit
+                        # the backfill with it so restarts never reset a retry budget.
+                        db.execute('BEGIN IMMEDIATE')
+                        if 'attempts' not in {r[1] for r in db.execute('PRAGMA table_info(analysis)')}:
+                            db.execute('ALTER TABLE analysis ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0')
+                            db.execute('ALTER TABLE analysis ADD COLUMN retry_at INTEGER NOT NULL DEFAULT 0')
+                            db.execute("ALTER TABLE analysis ADD COLUMN error_code TEXT NOT NULL DEFAULT ''")
+                            db.execute('ALTER TABLE analysis ADD COLUMN isolated INTEGER NOT NULL DEFAULT 0')
+                            db.execute("""UPDATE analysis SET state='retry',attempts=1,error_code='previous'
+                                          WHERE state='failed'""")
+                        db.commit()
                         if self.unified and self.archive_id is None:
                             grid.install(db)
                         import_stacks.initialize(db)
@@ -546,7 +560,7 @@ class PhoneInbox:
             if not self.previews_enabled(db):
                 return False
             row = db.execute('''SELECT imports.* FROM preview_jobs JOIN imports USING(id)
-                                WHERE due<=? ORDER BY due,id LIMIT 1''', (int(time.time()),)).fetchone()
+                                WHERE due<=? AND failures<=3 ORDER BY due,id LIMIT 1''', (int(time.time()),)).fetchone()
         if row is None:
             return False
         try:

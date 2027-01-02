@@ -118,7 +118,8 @@ def extract_location(path):
                 value = iptc.get(key)
                 if isinstance(value, bytes):
                     labels.append(value.decode("utf-8", errors="replace").strip())
-        except (OSError, ValueError, TypeError):
+        except (OSError, ValueError, TypeError, SyntaxError):
+            # A broken optional IPTC block must not discard GPS/XMP or a sidecar.
             pass
         labels = list(dict.fromkeys(x for x in labels if x))
         if labels:
