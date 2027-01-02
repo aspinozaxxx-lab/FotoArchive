@@ -84,6 +84,8 @@
     </section>
     <div id="scroller" tabindex="0" aria-label="Снимки и видео"><div id="grid"></div><div id="progress" role="status"></div></div>
     <footer><span id="position"></span><button id="collect" data-icon="plus">В подборку</button>
+      <button id="sendSelected" data-icon="share" title="Поделиться выбранными" disabled hidden></button>
+      <button id="trashSelected" data-icon="trash" title="Удалить из библиотеки" disabled></button>
       <button id="stacks" data-icon="stack" class="on">Стопки</button>
       <button id="layout" data-icon="grid" title="Сетка или мозаика"></button>
       <input id="zoom" type="range" min="105" max="330" value="185" aria-label="Размер миниатюр">
@@ -94,11 +96,31 @@
 <dialog id="settings"><div class="row"><h2 id="myArchive">Фотоархив</h2><button data-close data-icon="x" title="Закрыть"></button></div>
   <button id="importMenu" data-icon="folder">Загрузить папку</button>
   <button id="showVisibility" data-icon="eye">Видимость папок</button>
+  <button id="showTrash" data-icon="trash">Корзина</button>
   <button id="changePassword" data-icon="key">Сменить пароль</button>
   <button id="showStats" data-icon="process">Сведения об архиве</button>
   <button id="admin" data-icon="sliders" hidden>Администрирование</button>
   <button id="addUser" data-icon="people" hidden>Создать архив пользователя</button>
   <button id="logout" data-icon="logout">Выйти</button>
+</dialog>
+<dialog id="removeItems" aria-labelledby="removeTitle">
+  <h2 id="removeTitle">Удалить из библиотеки?</h2>
+  <p id="removeCount"></p>
+  <p id="removeMessage"></p>
+  <p id="removeError" role="alert"></p>
+  <div class="row"><button data-close autofocus>Отмена</button><button id="removeConfirm" data-icon="trash">В корзину</button></div>
+</dialog>
+<dialog id="trash" aria-labelledby="trashTitle">
+  <div class="row"><h2 id="trashTitle">Корзина</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <div id="trashList"></div>
+  <div id="trashStatus" role="status"></div>
+  <button id="trashMore" hidden>Показать ещё</button>
+  <button id="trashRestore" class="primary" hidden></button>
+</dialog>
+<dialog id="sharing" aria-labelledby="sharingTitle">
+  <div class="row"><h2 id="sharingTitle">Поделиться</h2><button data-close data-icon="x" title="Закрыть"></button></div>
+  <p id="shareStatus" role="status"></p>
+  <button id="shareNow" data-icon="share" class="primary" disabled>Выбрать приложение</button>
 </dialog>
 <dialog id="visibility" aria-labelledby="visibilityTitle">
   <div class="row"><h2 id="visibilityTitle">Видимость папок</h2><button data-close data-icon="x" title="Закрыть"></button></div>
@@ -129,6 +151,13 @@
   <input hidden id="diskInput" type="file" webkitdirectory multiple>
   <button class="primary" id="chooseDisk" data-icon="folder">Выбрать папку на диске</button>
   <p id="reselect">Чтобы продолжить прерванную загрузку, выберите ту же папку.</p>
+  <section id="folderChoice" hidden>
+    <h3 id="folderConflict"></h3>
+    <p id="folderWarning"></p>
+    <label>Имя новой папки<input id="newFolder" maxlength="180" autocomplete="off"></label>
+    <div class="row"><button id="folderRename" class="primary">Загрузить отдельно</button>
+      <button id="folderMerge">Объединить</button></div>
+  </section>
   <section id="batch" hidden>
     <div class="row"><strong id="diskName"></strong><span id="diskCount"></span></div>
     <progress id="diskBar" max="1" value="0" aria-label="Загружено"></progress>
@@ -198,6 +227,7 @@
     <button id="faceToggle" data-icon="face" aria-pressed="true" title="Рамки лиц"></button>
     <button id="like" data-icon="search" title="Найти похожие"></button>
     <button id="pick" data-icon="plus" title="В подборку"></button>
+    <button id="trashCurrent" data-icon="trash" title="Удалить из библиотеки"></button>
     <a id="download" data-icon="download" title="Скачать оригинал" download></a>
     <button id="full" data-icon="full" title="Развернуть"></button>
     <button data-close data-icon="x" title="Закрыть"></button>

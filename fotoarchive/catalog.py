@@ -121,17 +121,22 @@ class Catalog:
         uri = (cfg.data_dir / 'catalog.sqlite3').resolve().as_uri() + '?mode=ro'
         portable = os.environ.get('FOTOARCHIVE_SEARCH') == 'portable'
         if portable:
-            compact = (cfg.data_dir/'portable'/'browse.sqlite3').resolve().as_uri()+'?mode=ro&immutable=1'
+            reader.unified = (cfg.data_dir/'phone-inbox'/'.catalog-v2').is_file()
+            compact = uri if reader.unified else (cfg.data_dir/'portable'/'browse.sqlite3').resolve().as_uri()+'?mode=ro&immutable=1'
             reader.db = sqlite3.connect(compact, uri=True, timeout=1)
             try:
-                # Only the read-heavy media tables are mirrored. Mutable people,
-                # collections and their revisions always come from the catalogue.
-                reader.db.execute('ATTACH DATABASE ? AS archive', (uri,))
+                if reader.unified:
+                    # The immutable overview, annotations and incoming receipts
+                    # now share one WAL. Keep the precomputed Live Photo map.
+                    reader.db.execute('CREATE TEMP VIEW live_items AS SELECT * FROM main.live_cache')
+                else:
+                    reader.db.execute('ATTACH DATABASE ? AS archive', (uri,))
                 identity,revision = reader.db.execute('SELECT identity, revision FROM snapshot_info').fetchone()
                 if any(reader.state(k)!=v for k,v in json.loads(revision).items()):
                     raise ValueError('Browse snapshot belongs to a different catalogue')
                 reader.layout_identity = identity
-                reader.stack_snapshot = cfg.data_dir/'portable'/'stacks.sqlite3'
+                reader.stack_snapshot = (cfg.data_dir/'catalog.sqlite3' if reader.unified else
+                                         cfg.data_dir/'portable'/'stacks.sqlite3')
                 reader.db.execute('PRAGMA mmap_size=805306368')
             except Exception:
                 reader.db.close()

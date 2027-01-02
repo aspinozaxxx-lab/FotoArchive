@@ -60,7 +60,8 @@ class Reconciler:
         if self.catalog is None:
             self.catalog = Catalog.open_reader(self.cfg)
         db = self.catalog.db
-        revision = (self.catalog.state('browse_revision'), db.execute('PRAGMA data_version').fetchone()[0])
+        revision = (self.catalog.state('browse_revision'), None if getattr(self.catalog,'unified',False)
+                    else db.execute('PRAGMA data_version').fetchone()[0])
         if self.revision != revision:
             # One scan of the compact catalogue on the home server. Never rescan originals.
             with db:
@@ -72,7 +73,7 @@ class Reconciler:
             self.revision = revision
         return db
 
-    def _library(self, db, wanted):
+    def _library(self, db, wanted, inbox):
         size, digest = wanted['main']
         sql = '''SELECT a.id,a.path,a.mtime_ns FROM audit_index i
                  CROSS JOIN assets a ON a.id=i.id
@@ -84,6 +85,8 @@ class Reconciler:
             return verified(path, self.cfg.root, spec, row['mtime_ns'])
         state = 'missing'
         for candidate in db.execute(sql, (digest, size)):
+            if inbox.execute('SELECT 1 FROM recycled WHERE asset=? AND purged=1',(candidate['id'],)).fetchone():
+                continue
             try:
                 if not check(candidate, wanted['main']):
                     state = 'unavailable'
@@ -137,7 +140,7 @@ class Reconciler:
                 if cancelled():
                     break
                 incoming = self._inbox(inbox, wanted)
-                result = incoming if incoming=='inbox' or archive is None else self._library(archive, wanted)
+                result = incoming if incoming=='inbox' or archive is None else self._library(archive, wanted, inbox)
                 if result=='missing' and (incoming=='unavailable' or (self.cfg and not self.cfg.root.is_dir())):
                     result = 'unavailable'
                 results.append(result)

@@ -27,7 +27,7 @@ from . import download, people, phone, mobile, imports as incoming
 from .accounts import Accounts, username
 from .maps import Maps
 from .movies import Movies
-from . import processing
+from . import processing, selections
 from .disk import Scanner
 from .reconcile import Reconciler
 
@@ -238,6 +238,7 @@ def create_app(account,cfg, *, edge=None):
             if user.owner:
                 box = phone.PhoneInbox(cfg.data_dir / 'phone-inbox')
                 reader.inbox = ranked.inbox = tree.inbox = box
+                files.inbox = box
             else:
                 box = phone.PhoneInbox(accounts.folder(user), archive_id=user.archive_id,
                                        check_root=partial(accounts.folder, user))
@@ -289,8 +290,9 @@ def create_app(account,cfg, *, edge=None):
                     edge.authorize(request, user)
                 if request.path not in ('/api/me','/api/password','/api/logout','/api/users','/api/mobile/pair'):
                     if not user.owner:
-                        if not (request.path in ('/api/navigation','/api/status','/api/counts','/api/page','/api/phone','/api/folders')
-                                or request.path.startswith(('/api/phone/','/media/','/map/'))):
+                        if not (request.path in ('/api/navigation','/api/status','/api/counts','/api/page','/api/phone','/api/folders',
+                                                '/api/collect','/api/trash')
+                                or request.path.startswith(('/api/phone/','/media/','/map/','/download/'))):
                             raise web.HTTPNotFound()
                         accounts.folder(user)
                     request['inbox'], request['reconcile'] = store(user)
@@ -403,6 +405,11 @@ def create_app(account,cfg, *, edge=None):
             fn = partial(incoming.status, inbox, tree if owner else None, archive=True)
         elif action=='collect':
             fn = partial(save_selection,cfg,await body(request),inbox)
+        elif action=='trash':
+            payload = await body(request)
+            if payload.get('op')=='purge':
+                pool = media
+            fn = partial(selections.trash,cfg,inbox,payload)
         else:
             raise web.HTTPNotFound()
         result = await loop.run_in_executor(pool,fn)
@@ -418,7 +425,7 @@ def create_app(account,cfg, *, edge=None):
             response = web.StreamResponse(headers={'Content-Type':'application/zip',
                     'Content-Disposition':"attachment; filename*=UTF-8''"+quote(title)})
             await response.prepare(request)
-            stream = download.chunks(cfg,assets,mode)
+            stream = download.chunks(cfg,assets,mode,request['inbox'])
             try:
                 while part:=await loop.run_in_executor(exports,next,stream,None):
                     await response.write(part)
@@ -446,6 +453,14 @@ def create_app(account,cfg, *, edge=None):
         offset = int(request.query.get('offset','0'))
         limit = int(request.query.get('limit','72'))
         result = await asyncio.get_running_loop().run_in_executor(media,inbox.page,offset,limit)
+        return web.json_response(result)
+
+    async def upload_folder(request):
+        from .folders import prepare
+        if request.get('mobile'):
+            raise web.HTTPNotFound()
+        payload = await body(request)
+        result = await asyncio.get_running_loop().run_in_executor(imports,prepare,request['inbox'],payload)
         return web.json_response(result)
 
     async def reconcile_phone(request):
@@ -623,11 +638,12 @@ def create_app(account,cfg, *, edge=None):
     app.router.add_post('/api/logout',sessions.logout)
     app.router.add_get('/api/phone',phone_page)
     app.router.add_post('/api/phone/check',reconcile_phone)
+    app.router.add_post('/api/phone/folder',upload_folder)
     app.router.add_post('/api/phone/begin',transfer)
     app.router.add_post('/api/phone/finish',transfer)
     app.router.add_put(r'/api/phone/chunk/{uid:[a-f0-9]{64}}/{role:main|motion}',transfer)
     app.router.add_get('/api/{name:me|status|navigation|folders}',api)
-    app.router.add_post('/api/{name:page|collect|counts|person|save-person|suggestions|folders}',api)
+    app.router.add_post('/api/{name:page|collect|trash|counts|person|save-person|suggestions|folders}',api)
     app.router.add_get(r'/media/{kind:tiny|thumb|preview|details|original|video|live|hover}/{id:[0-9]{1,16}}/{version:[0-9]{1,12}}',serve)
     app.router.add_get(r'/portrait/{face:[A-Za-z0-9:_-]{1,128}}',portrait)
     app.router.add_get(r'/face-frame/{face:[A-Za-z0-9:_-]{1,128}}',portrait)

@@ -46,7 +46,10 @@ class PortableIndex:
                 or manifest['embedding']!=EMBED_VERSION or manifest['face']!=FACE_VERSION):
             raise ValueError('Search snapshot belongs to a different catalogue or model')
         self.tables = {k:Matrix(path,k,manifest['counts'][k]) for k in TABLES}
-        self.db = sqlite3.connect((path/'text.sqlite3').resolve().as_uri()+'?mode=ro&immutable=1',uri=True)
+        uri = ((catalog.cfg.data_dir/'catalog.sqlite3').resolve().as_uri()+'?mode=ro'
+               if getattr(catalog,'unified',False) else
+               (path/'text.sqlite3').resolve().as_uri()+'?mode=ro&immutable=1')
+        self.db = sqlite3.connect(uri,uri=True)
         self.stem = Stemmer.Stemmer('russian')
         self.results = OrderedDict()
 

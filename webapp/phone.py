@@ -18,7 +18,7 @@ import tempfile
 from threading import Lock
 import time
 from fotoarchive.config import VIDEO_FORMATS
-from . import import_stacks, visibility
+from . import import_stacks, visibility, selections
 from .import_stacks import BASE, CAPTURE, ORDER_HINT
 
 from .library import CARD, SORTS, detail_coordinates, filters, number, project, safe_file, string, strings
@@ -96,7 +96,7 @@ def manifest(data):
         captured = datetime.fromisoformat(captured).isoformat(timespec='seconds')
     spec = dict(parts=parts, captured_at=captured)
     if 'directory' in data:
-        # This is display metadata. No client-supplied path ever reaches the filesystem.
+        # A vault also requires its own reservation for the root folder.
         directory = string(data, 'directory', 990)
         if ('\\' in directory or any(not part.strip() or part in ('.', '..') or ':' in part
                                      for part in directory.split('/'))):
@@ -185,13 +185,14 @@ class PhoneInbox:
         self.media = storage/'Media' if (storage.parent/'.fotoarchive-vault').is_file() else None
         if self.media:
             self.root = storage
-        self.originals = self.media/'FotoArchive-Uploads' if self.media else self.root/'originals'
+        self.unified = bool(self.media and (storage/'.catalog-v2').is_file())
+        self.originals = self.media/('IPhoneUpload' if self.unified else 'FotoArchive-Uploads') if self.media else self.root/'originals'
         self.scanning = False
         self.scan_pending = 0
         self.scan_recent = []
         self.archive_id = archive_id
         self.check_root = check_root
-        self.database = self.root / 'imports.sqlite3'
+        self.database = self.root / ('catalog.sqlite3' if self.unified else 'imports.sqlite3')
         self.writer = Lock()
         self.render_lock = Lock()
         self.rendering = False
@@ -208,6 +209,10 @@ class PhoneInbox:
             raise ValueError('missing archive identifier')
         if self.media:
             self.media.mkdir(mode=0o700)
+            (self.root/'.catalog-v2').write_text('2\n',encoding='ascii')
+            self.unified = True
+            self.originals = self.media/'IPhoneUpload'
+            self.database = self.root/'catalog.sqlite3'
         self.database.touch(mode=0o600, exist_ok=False)
         with closing(sqlite3.connect(self.database)) as db, db:
             db.execute('CREATE TABLE archive_identity(archive_id TEXT PRIMARY KEY NOT NULL)')
@@ -222,7 +227,7 @@ class PhoneInbox:
                                            self.database.stat().st_nlink != 1):
             raise FileNotFoundError
         # A missing personal DB must never be recreated or adopted on access.
-        mode = 'rw' if private else 'rwc'
+        mode = 'rw' if private or self.unified else 'rwc'
         db = sqlite3.connect(self.database.absolute().as_uri() + '?mode=' + mode,
                              uri=True, isolation_level=None)
         try:
@@ -247,6 +252,9 @@ class PhoneInbox:
                         db.executescript('''
                             PRAGMA journal_mode=WAL;
                             CREATE TABLE IF NOT EXISTS hidden_folders(path TEXT NOT NULL PRIMARY KEY);
+                            CREATE TABLE IF NOT EXISTS folder_batches(
+                                source TEXT NOT NULL, signature TEXT NOT NULL, target TEXT NOT NULL,
+                                inode INTEGER NOT NULL, token TEXT UNIQUE NOT NULL, PRIMARY KEY(source,signature));
                             CREATE TABLE IF NOT EXISTS imports(
                                 id INTEGER PRIMARY KEY, uid TEXT NOT NULL UNIQUE,
                                 spec TEXT NOT NULL, updated INTEGER NOT NULL, item TEXT);
@@ -279,6 +287,7 @@ class PhoneInbox:
                                 id) WHERE item IS NOT NULL;
                         ''')
                         import_stacks.initialize(db)
+                        selections.initialize(db)
                     self.initialized = True
         db = self._connect()
         db.row_factory = sqlite3.Row
@@ -286,6 +295,10 @@ class PhoneInbox:
 
     def _folder(self, uid, ready):
         folder = (self.originals if ready else self.root/'partial') / uid[:2] / uid
+        if ready and self.unified:
+            receipt = self.root/'receipts'/uid[:2]/uid
+            if receipt.exists():
+                folder = receipt
         if (self.check_root or self.media) and folder.resolve() != folder:
             raise FileNotFoundError
         return folder
@@ -346,9 +359,15 @@ class PhoneInbox:
                         raise TransferError(409, 'inconsistent_storage')
             sync_dir(folder)
             main.update(original_filename=main['filename'], filename=item['filename'], ext=ext)
+        if 'folder_token' in spec:
+            from .folders import publish
+            publish(self,db,spec,item,folder)
         needs_render = not all((folder / name).is_file() for name in ('preview.jpg', 'thumb.jpg'))
         db.execute('BEGIN IMMEDIATE')
         with db:
+            if 'folder_token' in spec:
+                db.execute('INSERT INTO disk_files VALUES (?,?,?,?,0)',
+                           (main['local'],main['size'],main['mtime'],uid))
             db.execute('UPDATE imports SET item=?,spec=?,updated=? WHERE uid=?',
                        (json.dumps(item), json.dumps(spec), int(time.time()), uid))
             import_stacks.publish(db, row['id'])
@@ -369,13 +388,18 @@ class PhoneInbox:
     def begin(self, data):
         uid, spec = manifest(data)
         with self.writer, closing(self._open()) as db:
+            from .folders import route, existing
+            uid = route(self,db,spec,data,uid)
             row = db.execute('SELECT * FROM imports WHERE uid=?', (uid,)).fetchone()
             if not row:
+                if 'folder_token' in spec and existing(self,db,spec):
+                    return dict(upload_id=uid,complete=True,offsets={'main':spec['parts']['main']['size']},
+                                chunk_size=CHUNK)
                 self._expire(db)
                 if db.execute('SELECT count(*) FROM imports WHERE item IS NULL').fetchone()[0] >= 1024:
                     raise TransferError(429, 'pending_limit')
                 check_space(self.root, sum(p['size'] for p in spec['parts'].values()))
-                db.execute('INSERT INTO imports(uid,spec,updated) VALUES(?,?,?)',
+                db.execute('INSERT INTO imports(id,uid,spec,updated) SELECT high+1,?,?,? FROM receipt_counter WHERE singleton=1',
                            (uid, json.dumps(spec), int(time.time())))
                 row = self._lookup(db, uid)
             done = self._published(db, row)
@@ -397,12 +421,12 @@ class PhoneInbox:
                 row = self._lookup(db, uid)
             offsets = {}
             for role, part in json.loads(row['spec'])['parts'].items():
-                path = folder / (role + part['ext'])
+                path = self.resource(folder,role,part) if done else folder / (role + part['ext'])
                 size = path.stat().st_size if path.is_file() else 0
                 if size > part['size'] or (done and size != part['size']):
                     raise TransferError(409, 'inconsistent_storage')
                 if done:
-                    with safe_file(path, folder, PHOTOS | MOVIES).open('rb') as original:
+                    with path.open('rb') as original:
                         if hashlib.file_digest(original, 'sha256').hexdigest() != part['sha256']:
                             raise TransferError(409, 'inconsistent_storage')
                 offsets[role] = size
@@ -442,6 +466,10 @@ class PhoneInbox:
         spec = json.loads(row['spec'])
         uid, parts = row['uid'], spec['parts']
         stage, final = self._folder(uid, False), self._folder(uid, True)
+        if 'folder_token' in spec:
+            final = self.root/'receipts'/uid[:2]/uid
+            if final.resolve()!=final:
+                raise FileNotFoundError
         paths = {role: stage / (role + p['ext']) for role, p in parts.items()}
         for name, path in paths.items():
             if not path.is_file() or path.stat().st_size != parts[name]['size']:
@@ -476,7 +504,8 @@ class PhoneInbox:
         if corrected := meta.get('corrected_suffix'):
             filename = Path(filename).stem[:250 - len(corrected)] + corrected
             ext = corrected
-        folder = 'С диска/' + spec['directory'] if 'directory' in spec else 'С iPhone'
+        folder = (spec['directory'] if 'folder_token' in spec else
+                  'С диска/' + spec['directory'] if 'directory' in spec else 'С iPhone')
         item = dict(id=aid, version=1, folder=folder, filename=filename,
                     extension=ext, media_kind='video' if video else 'photo',
                     width=meta['width'], height=meta['height'], size=main['size'],
@@ -522,7 +551,14 @@ class PhoneInbox:
         # holds the upload lock, an SQLite transaction or the event loop.
         from fotoarchive.media import open_rgb
         folder = self._folder(row['uid'], True)
+        if self.unified and 'local' in json.loads(row['spec'])['parts']['main']:
+            folder = self.root/'receipts'/row['uid'][:2]/row['uid']
+            if folder.resolve()!=folder:
+                raise FileNotFoundError
         with self.render_lock, closing(self._open()) as db:
+            if not db.execute('SELECT 1 FROM imports WHERE id=? AND uid=? AND item IS NOT NULL',
+                              (row['id'],row['uid'])).fetchone():
+                raise FileNotFoundError
             job = db.execute('SELECT due FROM preview_jobs WHERE id=?', (row['id'],)).fetchone()
             if not self.previews_enabled(db) or (job and job['due'] > time.time()):
                 raise TransferError(503, 'preview_pending')
@@ -557,6 +593,7 @@ class PhoneInbox:
         with closing(self._open()) as db:
             db.execute('BEGIN')
             where = "item IS NOT NULL AND json_extract(spec,'$.directory') IS NULL"
+            where = selections.imported_where('', where, [])
             total = db.execute(f'SELECT count(*) FROM imports WHERE {where}').fetchone()[0]
             rows = db.execute(f'SELECT item,{CAPTURE} FROM imports WHERE {where} ORDER BY id DESC LIMIT ? OFFSET ?',
                               (limit, offset))
@@ -589,7 +626,7 @@ class PhoneInbox:
                 raise ValueError('sort')
         else:
             base = library.page(data,hidden)
-        if (library is not None and data.get('q')) or any(data.get(k) for k in ('people', 'examples', 'similar', 'collection_id',
+        if (library is not None and data.get('q')) or any(data.get(k) for k in ('people', 'examples', 'similar',
                                      'place', 'geo_bounds', 'has_gps', 'rejected')):
             return base
         if not self.database.is_file():
@@ -618,7 +655,7 @@ class PhoneInbox:
                 if data.get(key):
                     criteria.append(f"({CAPTURE}<>'' AND substr({CAPTURE},1,10){op}?)")
                     params.append(data[key])
-        where = ' AND '.join(criteria)
+        where = selections.imported_where(string(data,'collection_id',64), ' AND '.join(criteria), params)
         offset, limit = base['offset'], data.get('limit', 72)
         with closing(self._open()) as db:
             db.create_function('fold', 1, str.casefold)
@@ -720,6 +757,7 @@ class PhoneInbox:
         if kind in ('thumb', 'preview') and not motion:
             if not (folder / (kind + '.jpg')).is_file():
                 self._render(row)
+                folder = self._folder(row['uid'],True)
             return safe_file(folder / (kind + '.jpg'), folder, {'.jpg'})
         path = self.resource(folder,role,part)
         st = path.stat()

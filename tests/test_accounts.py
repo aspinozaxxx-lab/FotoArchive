@@ -125,8 +125,10 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
             await member.call('/api/page', {}, 401, primary['session'])
             for path in ('/media/details/1/1','/portrait/p','/face-frame/p','/download/'+'f'*32+'/original.zip'):
                 await member.call(path, status=404)
-            for path in ('person','save-person','suggestions','collect'):
+            for path in ('person','save-person','suggestions'):
                 await member.call('/api/'+path, {}, 404)
+            await member.call('/api/collect', {}, 400)
+            await member.call('/api/collect', dict(name='Чужие',items=[[1,1]]), 400)
             aid = await send(owner, a, own)
             assert (await member.call('/api/page', {'include_phone':True}))['total'] == 0
             assert (await member.call('/api/navigation'))['folders'] == []
@@ -148,6 +150,20 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
             path = f'/media/original/{bid}/1'
             assert await owner.call(path) == own
             assert await member.call(path) == photo
+            album = await member.call('/api/collect',dict(name='Поездка',items=[[bid,1]]))
+            cid = album['collection_id']
+            assert album['collections'][0]['total'] == 1
+            assert (await member.call('/api/page', dict(collection_id=cid)))['files'] == 1
+            assert not (await owner.call('/api/page', dict(include_phone=True,collection_id=cid)))['items']
+            await owner.call('/api/collect',dict(id=cid,items=[[aid,1]]),404)
+            await owner.call(f'/download/{cid}/original.zip',status=404)
+            await member.call('/api/trash',dict(op='remove',items=[[bid,1]]))
+            assert (await member.call('/api/page', {}))['files']==0
+            assert (await member.call('/api/navigation'))['collections'][0]['total']==0
+            assert (await owner.call('/api/trash',dict(op='list')))['total']==0
+            assert (await member.call('/api/trash',dict(op='list')))['items'][0]['id']==bid
+            await member.call('/api/trash',dict(op='restore',items=[[bid,1]]))
+            assert (await member.call('/api/page', dict(collection_id=cid)))['files']==1
             info = await member.call('/api/status')
             assert (info['photos'],info['videos'],info['original_bytes'],info['original_files'])==(1,0,len(photo),1)
             report = await owner.call('/api/admin')

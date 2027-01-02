@@ -272,6 +272,8 @@ class Controller:
             if owner and previous is None:
                 db.executemany('INSERT OR IGNORE INTO analysis(stage,asset,version,model) VALUES(?,?,?,?)',
                                self.catalog_jobs)
+                db.execute('''DELETE FROM analysis WHERE (asset,version) IN
+                            (SELECT asset,version FROM recycled WHERE purged=1)''')
             for stage,model in MODELS.items():
                 db.execute("""INSERT OR IGNORE INTO analysis(stage,asset,version,model)
                     SELECT ?,?+2*id,1,? FROM imports WHERE item IS NOT NULL

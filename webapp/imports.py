@@ -1,14 +1,22 @@
 """Navigation for a user's incoming originals, optionally combined with the owner's catalogue."""
 from collections import Counter
 from contextlib import closing
+import json
 
 from .library import filters
 from .phone import CAPTURE
-from . import visibility
+from . import visibility, selections
 
 
 def status(inbox, library, *, archive=False):
     result = library.status() if library else {}
+    gone = []
+    if library and inbox.database.is_file():
+        with closing(inbox._open()) as changes:
+            gone = [tuple(row) for row in changes.execute('SELECT asset,version FROM recycled WHERE purged=1')]
+        for field in ('total','metadata'):
+            if field in result:
+                result[field] = max(0,result[field]-len(gone))
     if archive:
         # Count before grouping into stacks. A Live Photo occupies two files.
         result.update(photos=0, videos=0, original_files=0, original_bytes=0)
@@ -22,7 +30,9 @@ def status(inbox, library, *, archive=False):
                     WHERE photo_id IS NOT NULL)) AS paired
                 FROM assets AS a NOT INDEXED WHERE a.present=1
                 AND NOT EXISTS (SELECT 1 FROM trash WHERE asset_id=a.id)
-            """).fetchone()
+                AND (a.id,a.version) NOT IN (
+                    SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))
+            """,(json.dumps(gone),)).fetchone()
             result.update(photos=files-videos-paired, videos=videos,
                           original_files=files, original_bytes=size)
     if inbox.database.is_file():
@@ -58,8 +68,8 @@ def navigation(inbox, library, data=None):
     else:
         result = dict(folders=[], dates=[], media={})
         if full:
-            result.update(people=[], collections=[], formats=[], bounds=[None, None], cameras=[], status={})
-    if (not inbox.database.is_file() or flt.collection_id or flt.geo_bounds or flt.place or flt.has_gps):
+            result.update(people=[], collections=selections.summary(inbox,None), formats=[], bounds=[None, None], cameras=[], status={})
+    if (not inbox.database.is_file() or flt.geo_bounds or flt.place or flt.has_gps):
         return result
     folders = Counter(dict(result['folders']))
     dates = Counter({m['month']: m['count'] for m in result['dates']})
@@ -72,9 +82,10 @@ def navigation(inbox, library, data=None):
             args.append(value)
     with closing(inbox._open()) as db:
         db.execute('BEGIN')
-        visible = visibility.import_clause(db,hidden)
+        visible = selections.imported_where('', visibility.import_clause(db,hidden), [])
+        condition = selections.imported_where(flt.collection_id,' AND '.join(where),args)
         sql = f"""SELECT json_extract(item,'$.folder'),json_extract(item,'$.media_kind'),
-                  substr({CAPTURE},1,10),count(*) FROM imports WHERE {' AND '.join(where)}{visible}
+                  substr({CAPTURE},1,10),count(*) FROM imports WHERE {condition}{visibility.import_clause(db,hidden)}
                   GROUP BY 1,2,3"""
         for folder, kind, day, count in db.execute(sql, args):
             in_folder = not parent or folder == parent or folder.startswith(parent+'/')

@@ -15,7 +15,7 @@ from fotoarchive.catalog import Catalog, Filters
 from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
 from fotoarchive.navigation import navigation_counts
 from fotoarchive.search_session import SearchSession
-from . import visibility
+from . import visibility, selections
 from .import_stacks import ORDER_HINT
 
 CARD = ('id','version','filename','folder','captured_at','media_kind','extension','width','height',
@@ -111,13 +111,22 @@ def safe_file(path,root,suffixes):
 class Files:
     def __init__(self,cfg):
         self.cfg = cfg
+        self.inbox = None
         self.locks = [Lock() for _ in range(16)]
+
+    def available(self,asset_id,version):
+        if self.inbox and self.inbox.database.is_file():
+            with closing(self.inbox._open()) as db:
+                if db.execute('SELECT 1 FROM recycled WHERE asset=? AND version=? AND purged=1',
+                              (asset_id,version)).fetchone():
+                    raise FileNotFoundError
 
     def portrait(self,face_id):
         with closing(Catalog.open_reader(self.cfg)) as cat:
             face = cat.face_info(face_id)
             if not face:
                 raise FileNotFoundError
+            self.available(face['asset_id'],face['file_version'])
             lookup(cat,face['asset_id'],face['file_version'])
             path = mounted_path(face['thumbnail'],os.getenv('FOTOARCHIVE_SOURCE_DATA'),self.cfg.data_dir)
             return safe_file(path,self.cfg.data_dir/'faces',{'.webp'})
@@ -128,6 +137,7 @@ class Files:
             face = cat.face_info(face_id)
             if not face or not face.get('unit_id'):
                 raise FileNotFoundError
+            self.available(face['asset_id'],face['file_version'])
             row = lookup(cat,face['asset_id'],face['file_version'])
         path = safe_file(row['path'],self.cfg.root,VIDEO_FORMATS)
         stat = path.stat()
@@ -139,6 +149,7 @@ class Files:
         return safe_file(preview,root,{'.jpg'})
 
     def get(self,kind,asset_id,version):
+        self.available(asset_id,version)
         with closing(Catalog.open_reader(self.cfg)) as cat:
             row = lookup(cat,asset_id,version)
             if kind=='details':
@@ -178,6 +189,8 @@ class Files:
 
 
 def save_selection(cfg,data,inbox=None):
+    if inbox is not None:
+        return selections.collect(cfg, inbox, data)
     name = string(data,'name',120)
     cid = string(data,'id',64)
     selected = data.get('items')
@@ -244,7 +257,7 @@ class Library:
     def filtered(self,data,hidden=None):
         if hidden is None:
             hidden = visibility.snapshot(self.inbox)
-        return visibility.filtered(self.open(), filters(data), hidden)
+        return visibility.filtered(self.open(), filters(data), hidden, self.inbox)
 
     def counts(self,data,hidden=None):
         flt = self.filtered(data,hidden)
@@ -259,17 +272,18 @@ class Library:
         db = cat.db
         if hidden is None:
             hidden = visibility.snapshot(self.inbox)
-        rev = cat.state('browse_revision'), hidden
+        scope = self.filtered({},hidden)
+        rev = cat.state('browse_revision'), hidden, getattr(scope,'recycled',())
         if self.facets is None or self.facets[0]!=rev or monotonic()-self.facets[1]>300:
-            sql, params = self.filtered({},hidden).expression()
+            sql, params = scope.expression()
             where = ' FROM assets WHERE '+sql+' '
             bounds = list(db.execute('SELECT min(substr(captured_at,1,10)),max(substr(captured_at,1,10))'+where,params).fetchone())
             cameras = [r[0] for r in db.execute('SELECT DISTINCT camera'+where+'ORDER BY camera',params) if r[0]]
             formats = [r[0] for r in db.execute('SELECT DISTINCT extension'+where+'ORDER BY extension',params) if r[0]]
             self.facets = rev,monotonic(),dict(bounds=bounds,cameras=cameras,formats=formats)
         people = [dict(r) for r in db.execute('SELECT id,name FROM people ORDER BY name')]
-        excluded = getattr(self.filtered({},hidden),'excluded',())
-        albums = collections_store.summary(db,excluded=excluded)['collections']
+        albums = selections.summary(self.inbox,cat) if self.inbox else collections_store.summary(
+            db,excluded=getattr(scope,'excluded',()))['collections']
         return self.facets[2] | self.counts({},hidden) | dict(people=people,collections=albums,status=self.status())
 
     def search_index(self):

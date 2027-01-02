@@ -79,6 +79,8 @@ def import_clause(db, hidden):
 class VisibleFilters(Filters):
     # Immutable and part of the keys for stacks, facets and ranked search.
     excluded: tuple = ()
+    album: str = ''
+    recycled: tuple = ()
 
     def expression(self, literal=False):
         sql, params = super().expression(literal)
@@ -89,6 +91,15 @@ class VisibleFilters(Filters):
                 values = 'SELECT value FROM json_each(?)'
                 params.append(json.dumps(self.excluded, ensure_ascii=False))
             sql += f' AND folder NOT IN ({values})'
+        for values, test in ((self.album, 'IN'), (self.recycled, 'NOT IN')):
+            if values:
+                encoded = values if isinstance(values, str) else json.dumps(values)
+                if literal:
+                    ids = ','.join(str(int(i)) for i in json.loads(encoded)) or '-1'
+                    sql += f' AND asset_id {test} ({ids})'
+                else:
+                    sql += f' AND id {test} (SELECT value FROM json_each(?))'
+                    params.append(encoded)
         return sql, params
 
 
@@ -99,11 +110,27 @@ def exclusions(db, hidden):
     return tuple(path for path, in rows if not hidden.isdisjoint(ancestors(path)))
 
 
-def filtered(catalog, flt, hidden):
-    if not hidden:
+def filtered(catalog, flt, hidden, inbox=None):
+    from . import selections
+    excluded, removed, album = (), (), ''
+    if hidden:
+        key = catalog.state('browse_revision'), hidden
+        if getattr(catalog, '_visibility_key', None) != key:
+            catalog._excluded = exclusions(catalog.db, hidden)
+            catalog._visibility_key = key
+        excluded = catalog._excluded
+    if inbox and inbox.database.is_file():
+        with closing(inbox._open()) as db:
+            db.execute('BEGIN')
+            gone = dict(db.execute('SELECT asset,version FROM recycled WHERE asset<?', (selections.BASE,)))
+            if gone:
+                ids = catalog.db.execute('SELECT id,version FROM assets WHERE id IN (SELECT value FROM json_each(?))',
+                                         (json.dumps(list(gone)),))
+                removed = tuple(i for i,v in ids if gone[i]==v)
+            cid = flt.collection_id
+            if cid and db.execute('SELECT 1 FROM albums WHERE id=?',(cid,)).fetchone():
+                album = json.dumps([i for i in selections.member_ids(db, catalog, cid) if i < selections.BASE])
+                flt.collection_id = ''
+    if not (excluded or album or removed):
         return flt
-    key = catalog.state('browse_revision'), hidden
-    if getattr(catalog, '_visibility_key', None) != key:
-        catalog._excluded = exclusions(catalog.db, hidden)
-        catalog._visibility_key = key
-    return VisibleFilters(**vars(flt), excluded=catalog._excluded) if catalog._excluded else flt
+    return VisibleFilters(**vars(flt), excluded=excluded, album=album, recycled=removed)

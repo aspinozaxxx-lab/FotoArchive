@@ -43,7 +43,9 @@ class Presentation:
         self.signature = None
 
     def attach(self,path):
-        self.db.execute('ATTACH DATABASE ? AS shared_stacks',(str(path),))
+        cat = self.session.catalog
+        if not (getattr(cat,'unified',False) and path == cat.stack_snapshot):
+            self.db.execute('ATTACH DATABASE ? AS shared_stacks',(str(path),))
         self.map_path = path
         self.mapping_ready = True
 

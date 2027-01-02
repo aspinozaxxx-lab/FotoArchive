@@ -66,7 +66,7 @@ def publish(box, main, info, motion=None):
             return
         if db.execute('SELECT 1 FROM imports WHERE uid=?',(uid,)).fetchone():
             return
-        index = db.execute('INSERT INTO imports(uid,spec,updated) VALUES(?,?,?)',
+        index = db.execute('INSERT INTO imports(id,uid,spec,updated) SELECT high+1,?,?,? FROM receipt_counter WHERE singleton=1',
                            (uid,json.dumps(spec),int(time.time()))).lastrowid
         aid = BASE+2*index
         item = dict(id=aid,version=1,filename=main['filename'],extension=main['ext'],folder=name,

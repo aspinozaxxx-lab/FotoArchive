@@ -11,6 +11,8 @@ let profile=null;
 const scoped = path => path+'?session='+encodeURIComponent(profile.session);
 const media = (a,kind) => scoped('/media/'+kind+'/'+a.id+'/'+a.version);
 const icons = {
+  trash:'M3 6H21M6 6L7 21H17L18 6M9 6V3H15V6M10 10V17M14 10V17',
+  share:'M8 9H4V21H20V9H16M12 15V2M7 7L12 2L17 7',
   eye:'M2 12Q12 -3 22 12Q12 27 2 12ZM9 12A3 3 0 1 0 15 12A3 3 0 1 0 9 12',
   slash:'M3 3L21 21M8 6Q16 3 22 12L19 16M5 8L2 12Q8 21 16 18M10 10Q8 15 14 14',
   key:'M14 4A5 5 0 1 1 12 12L4 20H2V16L10 8A5 5 0 0 1 14 4M15 7H16M5 14L8 17',
@@ -719,7 +721,7 @@ function paint(force=false){
   }
   const at=Math.min(rows.length-1,Math.floor(sc.scrollTop/(4*step))*n);
   $('position').textContent=selected.size>1?'Выбрано '+fmt(selected.size):at>=0?stamp(rows[at].captured_at):'';
-  $('add').disabled=$('collect').disabled=!selected.size;
+  $('sendSelected').disabled=$('trashSelected').disabled=$('add').disabled=$('collect').disabled=!selected.size;
   if(rows.length&&sc.scrollTop+sc.clientHeight+step*4>=edge&&!busy&&(rows.length<total||more))fetchPage();
 }
 function schedule(){if(!queued){queued=true;requestAnimationFrame(()=>{queued=false;paint()})}}
@@ -862,7 +864,6 @@ let selection=[];
 function openBasket(one){
   selection=one?[one]:[...selected.values()];
   if(!selection.length)return;
-  if(selection.some(a=>a.id>=1e12)){notify('Для загруженных оригиналов подборки пока недоступны');return}
   $('saveResult').textContent='';$('albums').value='';$('albumName').value='';$('albums').onchange();
   if(selection.length>500){notify('За один раз можно добавить до 500 файлов');return}
   $('basket').showModal();
@@ -876,9 +877,132 @@ $('save').onsubmit=async e=>{
   try{
     const r=await request('/api/collect',{id:$('albums').value,name:$('albumName').value,items:selection.map(a=>[a.id,a.version])});
     nav.collections=r.collections;renderCollections();$('basket').close();refreshCounts(true);
+    if(state.collection_id===r.collection_id)reload();
     notify('Добавлено в подборку · '+r.changed);
   }catch{$('saveResult').textContent='Не удалось сохранить. Проверьте название и состав подборки.'}
   finally{submit.disabled=false}
+};
+// Never infer a destructive action from the current focus. Keep the IDs and
+// versions on the confirmation screen fixed even if the grid refreshes.
+const idsFor = items=>items.map(a=>[a.id,a.version]);
+const bin=$('trash'), confirmRemoval=$('removeItems');
+let binItems=[], binOffset=0, binBusy=false;
+function confirmItems(items,permanent=false){
+  if(!items.length)return;
+  if(items.length>500){notify('Выберите до 500 снимков');return}
+  const action=$('removeConfirm');
+  $('removeTitle').textContent=permanent?'Удалить с диска сервера?':'Удалить из библиотеки?';
+  $('removeCount').textContent=items.length===1?items[0].filename:'Выбрано · '+fmt(items.length);
+  $('removeMessage').textContent=permanent?
+    'Восстановить оригинал из архива будет невозможно.'+(items[0].live_id?' Удалятся обе части Live Photo.':''):
+    'Оригиналы останутся на диске. Снимки можно вернуть из корзины вместе с подборками.';
+  action.textContent=permanent?'Удалить навсегда':'В корзину';
+  $('removeError').textContent='';
+  action.onclick=async()=>{
+    action.disabled=true;
+    try{
+      await request('/api/trash',{items:idsFor(items),op:permanent?'purge':'remove',ticket:items[0].trash_ticket});
+      confirmRemoval.close();
+      if(viewer.open)viewer.close();
+      if(permanent)await listTrash(true);
+      else notify('В корзине · '+items.length);
+      refreshLibrary();
+    }catch{
+      $('removeError').textContent='Не удалось подтвердить удаление. Обновите список и проверьте корзину.';
+      if(permanent)await listTrash(true);
+    }finally{action.disabled=false}
+  };
+  confirmRemoval.showModal();
+}
+function refreshLibrary(){
+  counterId++;countsKey='';
+  reload();
+  navigate().catch(()=>notify('Не удалось обновить список подборок'));
+}
+$('trashSelected').onclick=()=>confirmItems([...selected.values()]);
+$('trashCurrent').onclick=()=>{if(rows[focus])confirmItems([rows[focus]])};
+async function restoreItems(items){
+  if(binBusy||!items.length)return;
+  binBusy=true;
+  try{
+    await request('/api/trash',{op:'restore',items:idsFor(items)});
+    binBusy=false;
+    await listTrash(true);
+    refreshLibrary();
+  }catch{
+    binBusy=false;
+    $('trashStatus').textContent='Не удалось восстановить. Откройте корзину заново.';
+  }
+}
+async function listTrash(reset){
+  if(binBusy)return;
+  binBusy=true;
+  const list=$('trashList'), restore=$('trashRestore'), more=$('trashMore');
+  if(reset){binItems=[];binOffset=0;list.replaceChildren()}
+  $('trashStatus').textContent='Загружаю…';
+  more.hidden=restore.hidden=true;
+  try{
+    const page=await request('/api/trash',{op:'list',offset:binOffset,limit:100});
+    binOffset=page.offset+100;
+    for(const a of page.items){
+      if(binItems.some(old=>old.id===a.id))continue;
+      binItems.push(a);
+      const row=el('div','','row'),img=el('img'),label=el('span',a.filename);
+      img.loading='lazy';img.src=media(a,'thumb');img.alt='';label.title=a.filename+' · '+stamp(a.captured_at);
+      const remove=button('',()=>{if(!binBusy)confirmItems([a],true)},'trash');
+      remove.title='Удалить навсегда';remove.setAttribute('aria-label',remove.title+' '+a.filename);
+      row.append(img,label);
+      if(!a.purge_pending)row.append(button('Вернуть',()=>restoreItems([a])));
+      else row.append(el('small','Завершите удаление'));
+      row.append(remove);list.append(row);
+    }
+    $('trashStatus').textContent=binItems.length||page.more?'':'Корзина пуста';
+    more.hidden=!page.more;
+    const batch=binItems.filter(x=>!x.purge_pending).slice(0,500);
+    restore.hidden=batch.length<2;
+    restore.textContent='Вернуть · '+fmt(batch.length);
+    restore.onclick=()=>restoreItems(batch);
+  }catch{
+    $('trashStatus').textContent='Не удалось обновить корзину.';
+    more.hidden=false;
+  }finally{binBusy=false}
+}
+$('showTrash').onclick=()=>{$('settings').close();bin.showModal();listTrash(true)};
+$('trashMore').onclick=()=>listTrash(false);
+
+// Web Share requires a fresh user gesture *after* downloads have finished.
+// Only local File objects go to the recipient, never URLs with session data.
+const send=$('sendSelected'),sharing=$('sharing'),shareNow=$('shareNow');
+send.hidden=!(navigator.share&&navigator.canShare);
+send.onclick=async()=>{
+  const items=[...selected.values()];
+  if(!items.length)return;
+  if(items.length>500){notify('Выберите до 500 снимков');return}
+  const abort=new AbortController(), files=[], status=$('shareStatus');
+  shareNow.disabled=true;
+  sharing.onclose=()=>{abort.abort();shareNow.onclick=null;sharing.onclose=null};
+  sharing.showModal();
+  try{
+    for(const a of items){
+      status.textContent='Загрузка оригиналов · '+fmt(files.length+1)+' из '+fmt(items.length);
+      const resp=await fetch(media(a,'original'),{signal:abort.signal,cache:'no-store',credentials:'same-origin'});
+      if(!resp.ok)throw new Error();
+      const blob=await resp.blob();
+      const type=({jpg:'image/jpeg',jpeg:'image/jpeg',png:'image/png',heic:'image/heic',webp:'image/webp',
+        mov:'video/quicktime',mp4:'video/mp4'})[a.filename.split('.').pop().toLowerCase()]||blob.type;
+      files.push(new File([blob],a.filename,{type}));
+    }
+    if(abort.signal.aborted)return;
+    if(!navigator.canShare({files})){
+      status.textContent='Браузер не поддерживает отправку этих файлов. Скачайте их через подборку.';return;
+    }
+    status.textContent='Готово к отправке · '+fmt(files.length);
+    shareNow.disabled=false;
+    shareNow.onclick=async()=>{
+      try{await navigator.share({files});sharing.close()}
+      catch(e){if(e.name!=='AbortError')status.textContent='Не удалось отправить. Попробуйте выбрать меньше файлов.'}
+    };
+  }catch{if(!abort.signal.aborted)status.textContent='Не удалось подготовить файлы.'}
 };
 const viewer=$('viewer'),stage=$('stage'),film=$('film');
 function stopPlayback(){
@@ -935,7 +1059,7 @@ function openViewer(i){
   const a=rows[i];
   $('caption').textContent=a.filename+' · '+stamp(a.captured_at);
   $('download').href=media(a,'original');
-  $('like').hidden=$('pick').hidden=a.id>=1e12;
+  $('like').hidden=a.id>=1e12;
   showMedia(a,true);
   film.replaceChildren();
   for(let j=Math.max(0,i-5);j<=Math.min(rows.length-1,i+5);j++){
@@ -984,8 +1108,7 @@ function unlock(identity){
   $('admin').hidden=!profile.owner;
   $('menu').title='Архив · '+profile.user;
   if(!profile.owner){
-    for(const id of ['persons','places','mapToggle','add','collect','collections'])$(id).hidden=true;
-    $('collections').previousElementSibling.hidden=true;
+    for(const id of ['persons','places','mapToggle'])$(id).hidden=true;
     $('query').placeholder='Имя файла или папки';
   }
   logged=true;$('gate').hidden=true;shell.hidden=false;closeRail();
