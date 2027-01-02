@@ -5,7 +5,30 @@ import json
 
 from .library import filters
 from .phone import CAPTURE
-from . import visibility, selections
+from . import grid, visibility, selections
+
+
+def original_totals(cat, gone):
+    # One cache per read connection, never shared between archives. Moving to
+    # the bin keeps the originals. A completed purge changes the cache key.
+    key = cat.state('browse_revision'), tuple(gone)
+    if getattr(cat, '_totals_key', None) != key:
+        row = cat.db.execute(f"""
+            WITH removed AS MATERIALIZED (
+                SELECT json_extract(value,'$[0]') asset,json_extract(value,'$[1]') version
+                FROM json_each(?))
+            SELECT count(*), coalesce(sum(a.size),0),
+                count(*) FILTER (WHERE a.media_kind='video'
+                    AND a.id NOT IN (SELECT motion_id FROM live_items)),
+                count(*) FILTER (WHERE a.id IN (SELECT motion_id FROM live_items
+                    WHERE photo_id IS NOT NULL))
+            FROM {grid.source(cat,'a')} LEFT JOIN removed r ON r.asset=a.id AND r.version=a.version
+            WHERE a.present=1 AND r.asset IS NULL
+            AND NOT EXISTS (SELECT 1 FROM trash WHERE asset_id=a.id)
+        """,(json.dumps(gone),)).fetchone()
+        cat._original_totals = tuple(row)
+        cat._totals_key = key
+    return cat._original_totals
 
 
 def status(inbox, library, *, archive=False):
@@ -13,7 +36,7 @@ def status(inbox, library, *, archive=False):
     gone = []
     if library and inbox.database.is_file():
         with closing(inbox._open()) as changes:
-            gone = [tuple(row) for row in changes.execute('SELECT asset,version FROM recycled WHERE purged=1')]
+            gone = [tuple(row) for row in changes.execute('SELECT asset,version FROM recycled WHERE purged=1 ORDER BY asset')]
         for field in ('total','metadata'):
             if field in result:
                 result[field] = max(0,result[field]-len(gone))
@@ -21,18 +44,7 @@ def status(inbox, library, *, archive=False):
         # Count before grouping into stacks. A Live Photo occupies two files.
         result.update(photos=0, videos=0, original_files=0, original_bytes=0)
         if library:
-            db = library.open().db
-            files, size, videos, paired = db.execute("""
-                SELECT count(*) AS originals, coalesce(sum(a.size),0) AS original_bytes,
-                count(*) FILTER (WHERE a.media_kind='video'
-                    AND a.id NOT IN (SELECT motion_id FROM live_items)) AS videos,
-                count(*) FILTER (WHERE a.id IN (SELECT motion_id FROM live_items
-                    WHERE photo_id IS NOT NULL)) AS paired
-                FROM assets AS a NOT INDEXED WHERE a.present=1
-                AND NOT EXISTS (SELECT 1 FROM trash WHERE asset_id=a.id)
-                AND (a.id,a.version) NOT IN (
-                    SELECT json_extract(value,'$[0]'),json_extract(value,'$[1]') FROM json_each(?))
-            """,(json.dumps(gone),)).fetchone()
+            files, size, videos, paired = original_totals(library.open(), gone)
             result.update(photos=files-videos-paired, videos=videos,
                           original_files=files, original_bytes=size)
     if inbox.database.is_file():
@@ -43,7 +55,7 @@ def status(inbox, library, *, archive=False):
                         count(json_extract(spec,'$.parts.motion.size')),
                         coalesce(sum(json_extract(spec,'$.parts.main.size')
                             + coalesce(json_extract(spec,'$.parts.motion.size'),0)),0)
-                    FROM imports WHERE item IS NOT NULL
+                    FROM imports INDEXED BY receipt_sizes WHERE item IS NOT NULL
                 """).fetchone()
                 result['photos'] += total-videos
                 result['videos'] += videos

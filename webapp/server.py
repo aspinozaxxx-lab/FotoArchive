@@ -339,10 +339,17 @@ def create_app(account,cfg, *, edge=None):
                 result.append((user,None))
         return result
 
+    gpu_probe = None
+
     async def admin(request):
+        nonlocal gpu_probe
         if not request['account'].owner:
             raise web.HTTPNotFound()
         loop = asyncio.get_running_loop()
+        # A slow or offline GPU must not stall either the dashboard or the
+        # queue scheduler. Share one probe across concurrent admin clients.
+        if gpu_probe is None or gpu_probe.done():
+            gpu_probe = loop.run_in_executor(None,controller.health)
         if request.method=='POST':
             data = await body(request)
             name = string(data,'archive',100)
@@ -354,7 +361,8 @@ def create_app(account,cfg, *, edge=None):
             preview_wakeup.set()
             compute_wakeup.set()
             scan_wakeup.set()
-        return web.json_response(await loop.run_in_executor(panels,controller.report,available()))
+        report = partial(controller.report,available(),probe=False)
+        return web.json_response(await loop.run_in_executor(panels,report))
 
     async def api(request):
         action = request.match_info['name']
@@ -614,6 +622,8 @@ def create_app(account,cfg, *, edge=None):
         compute.shutdown(cancel_futures=True)
         panels.shutdown(cancel_futures=True)
         await asyncio.gather(warm,*warming,return_exceptions=True)
+        if gpu_probe is not None:
+            await asyncio.gather(gpu_probe,return_exceptions=True)
         await loop.run_in_executor(views,reader.close)
         await loop.run_in_executor(navigation,tree.close)
         await loop.run_in_executor(search,ranked.close)

@@ -172,15 +172,19 @@ def analyzed(db, job):
 
 class View:
     """One compact index of ordered ids per vault. Fetch JSON only for a requested page."""
-    def __init__(self, db, key, where, params, order):
+    def __init__(self, db, key, where, params, order, grouping=True):
         self.key = key
         self.ids = array('q')
         self.groups = {}
         self.files = 0
+        # A mixed page uses binary partitioning. Reuse an ordered list for
+        # flat pages too, rather than re-sorting JSON for every comparison.
+        join = 'LEFT JOIN burst_photos b ON b.receipt=id' if grouping else ''
+        leader_sql = 'b.leader' if grouping else 'NULL'
         # The first matching member is the cover in the requested sort order.
         # Apply visibility and filters before counting or picking covers.
-        for index, leader in db.execute(f"""SELECT id,b.leader FROM imports
-                LEFT JOIN burst_photos b ON b.receipt=id WHERE {where} ORDER BY {order}""", params):
+        for index, leader in db.execute(f"""SELECT id,{leader_sql} FROM imports
+                {join} WHERE {where} ORDER BY {order}""", params):
             self.files += 1
             if leader is not None:
                 group = self.groups.setdefault(leader, [])

@@ -13,7 +13,7 @@ import zlib
 from fotoarchive.config import VIDEO_SEGMENT_MS, VIDEO_VERSION
 from fotoarchive.remote_protocol import digest, pack
 from fotoarchive.remote_store import VERSIONS
-from . import import_stacks, imports, phone
+from . import grid, import_stacks, imports, phone
 from .library import Library, Files
 
 MODELS = dict(VERSIONS, video=VIDEO_VERSION+':omni')
@@ -216,7 +216,7 @@ class Controller:
         self.baseline = None
         self.active = None
         self.last = {}
-        self.gpu = dict(state='offline')
+        self.gpu = dict(state='checking')
         self.checked = -1e9
         self.connection = None
         self.order = 0
@@ -228,12 +228,17 @@ class Controller:
         if time.monotonic()-self.checked>=4:
             try:
                 with closing(Gateway(self.socket)) as client:
+                    # A dashboard probe owns this socket. Leave the persistent
+                    # model worker's longer timeouts unchanged.
+                    if hasattr(client, 'socket'):
+                        client.socket.settimeout(4)
                     info = client.request('status')
-                    self.gpu = {k:info[k] for k in ('state','used','total','rate','cache_bytes','cache_limit') if k in info}
+                    current = {k:info[k] for k in ('state','used','total','rate','cache_bytes','cache_limit') if k in info}
                     for key in ('util','cpu_util'):
                         value = info.get(key)
                         if type(value) is int and 0 <= value <= 100:
-                            self.gpu[key] = value
+                            current[key] = value
+                    self.gpu = current
             except Exception:
                 self.gpu = dict(state='offline')
             self.checked = time.monotonic()
@@ -244,16 +249,20 @@ class Controller:
         # Old 'running' rows are unfinished work, never evidence of a live worker.
         if self.baseline is not None:
             return self.baseline
-        db = self.library.open().db
+        cat = self.library.open()
+        db = cat.db
         counts = Counter()
-        counts['preview','done'] = db.execute("""SELECT count(*) FROM assets a NOT INDEXED
+        counts['preview','done'] = db.execute(f"""SELECT count(*) FROM {grid.source(cat,'a')}
             WHERE present=1 AND metadata_ready=1 AND coalesce(thumbnail,'')<>''
             AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)""").fetchone()[0]
         for stage,status,count in db.execute("""SELECT stage,status,count(*) FROM jobs INDEXED BY jobs_ready
                 WHERE status IN ('done','error') GROUP BY status,stage"""):
             counts[stage,status] = count
-        rows = db.execute("""SELECT j.stage,a.id,a.version FROM jobs j INDEXED BY jobs_ready
-            CROSS JOIN assets a ON a.id=j.asset_id WHERE j.status IN ('pending','running')
+        # Look up only version and kind for unfinished jobs. Reading full
+        # metadata rows here can tie up the admin executor after each restart.
+        assets = grid.source(cat,'a') if grid.indexed(cat) else 'assets a'
+        rows = db.execute(f"""SELECT j.stage,a.id,a.version FROM jobs j INDEXED BY jobs_ready
+            CROSS JOIN {assets} ON a.id=j.asset_id WHERE j.status IN ('pending','running')
             AND j.file_version=a.version AND a.present=1 AND a.metadata_ready=1
             AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=a.id)
             AND (j.stage='location' OR (a.media_kind='video')=(j.stage='video'))""")
@@ -265,7 +274,7 @@ class Controller:
         base = self.catalogue() if owner else Counter()
         with closing(box._open()) as db:
             previous = self.seeded.get(box)
-            now = tuple(db.execute('SELECT count(*),max(id) FROM imports WHERE item IS NOT NULL').fetchone())
+            now = tuple(db.execute('SELECT count(*),max(id) FROM imports INDEXED BY available WHERE item IS NOT NULL').fetchone())
             if previous==now:
                 return base
             db.execute('BEGIN IMMEDIATE')
@@ -283,7 +292,7 @@ class Controller:
             self.seeded[box] = now
         return base
 
-    def report(self, accounts):
+    def report(self, accounts, *, probe=True):
         users = []
         for user,box in accounts:
             try:
@@ -328,7 +337,10 @@ class Controller:
                     unreadable=base['metadata','error']))
             except (OSError,ValueError,sqlite3.Error):
                 users.append(dict(name=user.name,unavailable=True))
-        return dict(archives=users,gpu=self.health())
+        gpu = self.health() if probe else dict(self.gpu)
+        if not probe and time.monotonic()-self.checked > 15:
+            gpu = dict(state='checking')
+        return dict(archives=users,gpu=gpu)
 
     def next_job(self, accounts, *, grouped=False):
         candidates = []

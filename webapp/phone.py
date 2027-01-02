@@ -18,7 +18,7 @@ import tempfile
 from threading import Lock
 import time
 from fotoarchive.config import VIDEO_FORMATS
-from . import import_stacks, visibility, selections
+from . import grid, import_stacks, visibility, selections
 from .import_stacks import BASE, CAPTURE, ORDER_HINT
 
 from .library import CARD, SORTS, detail_coordinates, filters, number, project, safe_file, string, strings
@@ -274,6 +274,8 @@ class PhoneInbox:
                                 state TEXT NOT NULL DEFAULT 'pending', value BLOB,
                                 PRIMARY KEY(stage,asset,version,model,offset_ms));
                             CREATE INDEX IF NOT EXISTS analysis_status ON analysis(stage,state,asset);
+                            CREATE INDEX IF NOT EXISTS analysis_dashboard ON analysis(stage,state,model)
+                                WHERE state<>'segment';
                             CREATE TABLE IF NOT EXISTS gpu_inputs(
                                 asset INTEGER NOT NULL, version INTEGER NOT NULL,
                                 variant TEXT NOT NULL, offset_ms INTEGER NOT NULL,
@@ -285,7 +287,14 @@ class PhoneInbox:
                             CREATE INDEX IF NOT EXISTS phone_taken ON imports(
                                 coalesce(nullif(json_extract(item,'$.captured_at'),''),json_extract(spec,'$.captured_at'),''),
                                 id) WHERE item IS NOT NULL;
+                            CREATE INDEX IF NOT EXISTS phone_only ON imports(id)
+                                WHERE item IS NOT NULL AND json_extract(spec,'$.directory') IS NULL;
+                            CREATE INDEX IF NOT EXISTS receipt_sizes ON imports(
+                                json_extract(item,'$.media_kind'),json_extract(spec,'$.parts.main.size'),
+                                json_extract(spec,'$.parts.motion.size')) WHERE item IS NOT NULL;
                         ''')
+                        if self.unified and self.archive_id is None:
+                            grid.install(db)
                         import_stacks.initialize(db)
                         selections.initialize(db)
                     self.initialized = True
@@ -663,24 +672,18 @@ class PhoneInbox:
             db.execute('BEGIN')
             where += visibility.import_clause(db, hidden)
             revision = db.execute('SELECT revision FROM burst_state').fetchone()[0]
-            if grouping:
-                key = (revision,where,tuple(params),order,hidden)
-                with self.burst_lock:
-                    view = self.burst_view
-                    if view is None or view.key != key:
-                        view = self.burst_view = import_stacks.View(db,key,where,params,order)
-                    visible, opened = view.expand(expanded)
-                count, files = len(visible), view.files
-            else:
-                count = files = db.execute(f'SELECT count(*) FROM imports WHERE {where}', params).fetchone()[0]
+            key = (revision,where,tuple(params),order,hidden,grouping)
+            with self.burst_lock:
+                view = self.burst_view
+                if view is None or view.key != key:
+                    view = self.burst_view = import_stacks.View(db,key,where,params,order,grouping)
+                visible, opened = view.expand(expanded if grouping else ())
+            count, files = len(visible), view.files
             if not count:
                 return base | {'phone_total': 0, 'phone_revision':revision}
 
             def phone(start, amount):
-                if grouping:
-                    return view.page(db,self._card,start,amount,visible,opened,anchors)
-                sql = f'SELECT item,{CAPTURE} FROM imports WHERE {where} ORDER BY {order} LIMIT ? OFFSET ?'
-                return [self._card(r) for r in db.execute(sql, [*params, amount, start])]
+                return view.page(db,self._card,start,amount,visible,opened,anchors)
 
             def desktop(start, amount):
                 if start >= base['total']:

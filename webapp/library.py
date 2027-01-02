@@ -15,7 +15,7 @@ from fotoarchive.catalog import Catalog, Filters
 from fotoarchive.config import SUPPORTED, VIDEO_FORMATS
 from fotoarchive.navigation import navigation_counts
 from fotoarchive.search_session import SearchSession
-from . import visibility, selections
+from . import grid, visibility, selections
 from .import_stacks import ORDER_HINT
 
 CARD = ('id','version','filename','folder','captured_at','media_kind','extension','width','height',
@@ -151,6 +151,15 @@ class Files:
     def get(self,kind,asset_id,version):
         self.available(asset_id,version)
         with closing(Catalog.open_reader(self.cfg)) as cat:
+            if kind=='thumb' and grid.indexed(cat):
+                entry = cat.db.execute("""SELECT thumbnail FROM assets INDEXED BY web_grid
+                    WHERE present=1 AND metadata_ready=1 AND id=? AND version=?
+                    AND NOT EXISTS(SELECT 1 FROM trash WHERE asset_id=assets.id)""",
+                    (asset_id,version)).fetchone()
+                if not entry or not entry[0]:
+                    raise FileNotFoundError
+                thumb = mounted_path(entry[0],os.getenv('FOTOARCHIVE_SOURCE_DATA'),self.cfg.data_dir)
+                return safe_file(thumb,self.cfg.data_dir/'thumbnails',{'.webp','.jpg','.png'})
             row = lookup(cat,asset_id,version)
             if kind=='details':
                 from fotoarchive.live_photos import decorate
@@ -276,7 +285,8 @@ class Library:
         rev = cat.state('browse_revision'), hidden, getattr(scope,'recycled',())
         if self.facets is None or self.facets[0]!=rev or monotonic()-self.facets[1]>300:
             sql, params = scope.expression()
-            where = ' FROM assets WHERE '+sql+' '
+            where = (' FROM assets INDEXED BY web_grid WHERE ' if grid.indexed(cat)
+                     else ' FROM assets WHERE ')+sql+' '
             bounds = list(db.execute('SELECT min(substr(captured_at,1,10)),max(substr(captured_at,1,10))'+where,params).fetchone())
             cameras = [r[0] for r in db.execute('SELECT DISTINCT camera'+where+'ORDER BY camera',params) if r[0]]
             formats = [r[0] for r in db.execute('SELECT DISTINCT extension'+where+'ORDER BY extension',params) if r[0]]
@@ -372,6 +382,9 @@ class Library:
                 sort = 'newest'
             opts = dict(stacks=data.get('stacks',True) is True,visual=True,seconds=5,versions=True,
                         sort=sort,expanded=strings(data,'expanded',512))
+            if not (flt.geo_bounds or flt.has_gps or flt.place) and grid.indexed(self.open()):
+                view = grid.Grid.select(self.open(), flt, opts['stacks'])
+                return view.page(data,opts,flt.media_kind,offset,limit,lambda item: project(item,CARD))
             cmd = dict(id=1,filters=vars(flt),presentation=opts)
             _,sess,_ = self.views.select(cmd,lambda:False,filters=flt)
         p = sess.page(offset=offset,limit=limit,expand=True)
