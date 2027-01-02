@@ -360,7 +360,7 @@ class Library:
             self.searches.popitem(last=False)[1].catalog.close()
         return session
 
-    def page(self,data,hidden=None):
+    def page(self,data,hidden=None,*,timing=None):
         self.open()
         flt = self.filtered(data,hidden)
         offset = number(data.get('offset',0),0,10000000)
@@ -375,6 +375,11 @@ class Library:
         sort = string(data,'sort',16) or 'newest'
         if sort not in (*SORTS, 'relevance'):
             raise ValueError('sort')
+        if ((q or similar) and os.environ.get('FOTOARCHIVE_SEARCH')=='portable'
+                and not (flt.geo_bounds or flt.has_gps or flt.place) and grid.indexed(self.open())):
+            from . import ranked
+            return ranked.page(self,flt,q,similar,sort,offset,limit,lambda item: project(item,CARD),
+                               timing if timing is not None else {})
         if q or similar or people or examples:
             sess = self.ranked(flt,q,similar,people,'any' if data.get('any') else 'all',offset,examples,rejected,sort)
         else:

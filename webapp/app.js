@@ -745,6 +745,22 @@ function toggleStack(a,i){
   if(expanded.has(a.stack_key))expanded.delete(a.stack_key);else expanded.add(a.stack_key);
   reload({key:a.stack_key,index:i,dy:topOf(i)-sc.scrollTop});
 }
+function showLatency(p,elapsed){
+  const timing=p.timing;
+  if(!timing)return;
+  const ms=v=>Math.round(v).toLocaleString('ru-RU')+' мс';
+  const detail=[['Ответ',elapsed],['Сервер',timing.server_ms],['В очереди',timing.queue_ms],
+    ['Запрос',timing.encode_ms],['Отбор',timing.prepare_ms],['Поиск',timing.rank_ms],
+    ['Сортировка',timing.order_ms],['Карточки',timing.cards_ms],
+    ['Вне сервера',Math.max(0,elapsed-timing.server_ms)]]
+    .filter(([,v])=>Number.isFinite(v)).map(([k,v])=>k+' · '+ms(v));
+  if(timing.cached)detail.push('Повторный запрос');
+  const metric=button('◷ '+ms(elapsed),()=>notify(detail.join('   /   ')));
+  metric.className='pageLatency';
+  metric.title=detail.join('\n');
+  metric.setAttribute('aria-label','Время отклика · '+ms(elapsed));
+  $('count').prepend(metric);
+}
 async function fetchPage(anchor=null){
   if(busy)return;
   busy=true;
@@ -752,7 +768,9 @@ async function fetchPage(anchor=null){
   progress.textContent='Загружаю…';
   let success=false;
   try{
+    const started=performance.now();
     const p=await request('/api/page',{...state,include_phone:true,import_stacks:true,expanded:[...expanded],offset:anchor?anchor.start:rows.length});
+    const elapsed=performance.now()-started;
     if(gen!==epoch)return;
     if(p.points)mapPoints(p.points);
     if(anchor)rows.length=anchor.start;
@@ -760,6 +778,7 @@ async function fetchPage(anchor=null){
     const files=p.files??total;
     $('count').textContent=fmt(files)+(more?'+ файлов':' '+quantity(files,'файл','файла','файлов'))+
       (total!==files?' · '+fmt(total)+' '+quantity(total,'карточка','карточки','карточек'):'');
+    showLatency(p,elapsed);
     progress.textContent='';
     if(!p.items.length){
       if(anchor){reload();return}

@@ -130,7 +130,10 @@ def test_isolated_originals_catalogue_resumption_and_stale_tabs(archives):
             await member.call('/api/collect', {}, 400)
             await member.call('/api/collect', dict(name='Чужие',items=[[1,1]]), 400)
             aid = await send(owner, a, own)
-            assert (await member.call('/api/page', {'include_phone':True}))['total'] == 0
+            page = await member.call('/api/page', {'include_phone':True})
+            assert page['total'] == 0
+            assert set(page['timing']) == {'server_ms','work_ms','queue_ms'}
+            assert all(0 <= t <= page['timing']['server_ms'] for t in page['timing'].values())
             assert (await member.call('/api/navigation'))['folders'] == []
             await member.call(f'/media/original/{aid}/1', status=404)
             assert (await member.call('/api/phone/check', {'items':[a]}))['results'] == ['missing']

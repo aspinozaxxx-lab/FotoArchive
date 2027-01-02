@@ -1,6 +1,7 @@
 """Exact search for a static, versioned web snapshot on pre-AVX2 machines."""
 from collections import OrderedDict
 import json
+import os
 import sqlite3
 
 import numpy as np
@@ -10,6 +11,7 @@ import Stemmer
 from fotoarchive.config import EMBED_VERSION, FACE_VERSION
 from fotoarchive.live_photos import display_sql, searchable_pairs
 from .snapshot import TABLES, signature, terms
+from . import grid
 
 
 class Matrix:
@@ -46,6 +48,15 @@ class PortableIndex:
                 or manifest['embedding']!=EMBED_VERSION or manifest['face']!=FACE_VERSION):
             raise ValueError('Search snapshot belongs to a different catalogue or model')
         self.tables = {k:Matrix(path,k,manifest['counts'][k]) for k in TABLES}
+        # Overlap read-ahead on spinning disks with the first CPU text-model load.
+        # The OS can drop these pages immediately under memory pressure.
+        if hasattr(os,'posix_fadvise') and hasattr(os,'POSIX_FADV_WILLNEED'):
+            for name in ('photos','places','video_descriptions'):
+                try:
+                    with (path/(name+'.npy')).open('rb') as src:
+                        os.posix_fadvise(src.fileno(),0,0,os.POSIX_FADV_WILLNEED)
+                except OSError:
+                    pass
         uri = ((catalog.cfg.data_dir/'catalog.sqlite3').resolve().as_uri()+'?mode=ro'
                if getattr(catalog,'unified',False) else
                (path/'text.sqlite3').resolve().as_uri()+'?mode=ro&immutable=1')
@@ -64,9 +75,28 @@ class PortableIndex:
             return None
         where,params = display_sql(self.catalog,filters)
         source = 'assets INDEXED BY assets_folder' if filters.folder else filters.asset_source(db)
+        if self._compact(filters):
+            source = 'assets INDEXED BY web_grid'
         ids = np.fromiter((r[0] for r in db.execute('SELECT id FROM '+source+' WHERE '+where,params)),np.int64)
         paired = searchable_pairs(self.catalog,filters)
         return np.union1d(ids,np.fromiter(paired,np.int64))
+
+    def _compact(self, filters):
+        return not (filters.place or filters.has_gps or filters.geo_bounds) and grid.indexed(self.catalog)
+
+    def _names(self, query, filters, limit=-1, offset=0):
+        if len(query.strip()) < 3:
+            return ()
+        if not self._compact(filters):
+            if limit < 0:
+                return self.catalog.named_ids(query, filters)
+            return self.catalog.name_matches(query, filters, limit, offset)
+        where, params = display_sql(self.catalog, filters)
+        literal = '"' + query.strip().replace('"', '""') + '"'
+        return self.catalog.db.execute(f"""SELECT a.id,a.version,NULL
+            FROM asset_names CROSS JOIN assets a INDEXED BY web_grid ON a.id=asset_names.rowid
+            WHERE asset_names MATCH ? AND {where} ORDER BY a.id LIMIT ? OFFSET ?""",
+            [literal] + params + [limit, offset])
 
     def face_batches(self,filters,excluded):
         table = self.tables['faces']
@@ -95,7 +125,7 @@ class PortableIndex:
             version = self.catalog.db.execute('SELECT revision FROM collections WHERE id=?',(filters.collection_id,)).fetchone()
             version = version[0] if version else None
         vector = np.asarray(vector,dtype=np.float32).reshape(-1)
-        key = (vector.tobytes(),query,repr(filters),version)
+        key = (vector.tobytes(),query,repr(filters),version,self.catalog.state('browse_revision'))
         if key in self.results:
             self.results.move_to_end(key)
             return self.results[key]
@@ -125,12 +155,12 @@ class PortableIndex:
             table = self.tables[name]
             for start in range(0,len(order),4096):
                 group = table.rows.take(order[start:start+4096])
-                ids = group['asset_id'].to_pylist()
-                versions = group['version'].to_pylist()
+                ids = group['asset_id'].to_numpy().tolist()
+                versions = group['version'].to_numpy().tolist()
                 units = group['unit_id'].to_pylist() if name!='places' else [None]*len(ids)
                 yield from zip(ids,versions,units)
         if query:
-            yield from self.catalog.named_ids(query,filters)
+            yield from self._names(query,filters)
 
     def candidates(self,vector,query,filters,limit=200,offset=0,merge_all=False,exact=True):
         # Use the same reciprocal-rank weights and per-source deduplication
@@ -151,7 +181,7 @@ class PortableIndex:
                     versions[aid] = row['version']
                     seen.add(aid)
         if query:
-            for rank,row in enumerate(self.catalog.name_matches(query,filters,limit=limit,offset=offset)):
+            for rank,row in enumerate(self._names(query,filters,limit=limit,offset=offset)):
                 aid = row['id']
                 scores[aid] = scores.get(aid,0.)+2/(60+offset+rank)
                 versions[aid] = row['version']

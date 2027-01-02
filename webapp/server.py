@@ -373,6 +373,8 @@ def create_app(account,cfg, *, edge=None):
         owner = request['account'].owner
         inbox = request['inbox']
         if action=='page':
+            started = time.perf_counter()
+            timing = {}
             data = await body(request)
             # Earlier iPhone clients explicitly skip imported IDs when expanding a stack.
             if data.get('include_phone') is True and 'import_stacks' not in data:
@@ -381,7 +383,7 @@ def create_app(account,cfg, *, edge=None):
                 fn = partial(inbox.catalog_page, None, data)
             elif any(data.get(k) for k in ('q','similar','people','examples')):
                 pool = search
-                fn = partial(ranked.page,data)
+                fn = partial(ranked.page,data,timing=timing)
             elif data.get('include_phone') is True:
                 fn = partial(inbox.catalog_page,reader,data)
             else:
@@ -420,6 +422,18 @@ def create_app(account,cfg, *, edge=None):
             fn = partial(selections.trash,cfg,inbox,payload)
         else:
             raise web.HTTPNotFound()
+        if action=='page':
+            queued = time.perf_counter()
+            def timed():
+                begin = time.perf_counter()
+                timing['queue_ms'] = round((begin - queued)*1000,1)
+                result = fn()
+                timing['work_ms'] = round((time.perf_counter() - begin)*1000,1)
+                return result
+            result = await loop.run_in_executor(pool,timed)
+            timing['server_ms'] = round((time.perf_counter() - started)*1000,1)
+            header = ', '.join(f'{k[:-3]};dur={v}' for k,v in timing.items() if k.endswith('_ms'))
+            return web.json_response(dict(result,timing=timing),headers={'Server-Timing':header})
         result = await loop.run_in_executor(pool,fn)
         return web.json_response(result)
 

@@ -323,3 +323,5 @@ body.noBoxes .faceLayer:not(.context) .faceHit{opacity:0}
 #mapCanvas .maplibregl-ctrl-attrib{font-size:10px;color:#0c1a21}
 #mapCanvas .maplibregl-ctrl-group button{padding:0}
 @media(max-width:700px){#mapTools #mapHint{display:none}#mapTools button,#mapTools label{padding:4px 3px}#mapTools{gap:2px}#mapTools #mapClose{margin-left:auto}}
+
+#count .pageLatency{min-height:0;padding:0 7px 0 0;background:none;color:var(--accent);border:0;font:inherit;font-variant-numeric:tabular-nums;cursor:pointer}
