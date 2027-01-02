@@ -1,6 +1,7 @@
 """Per-archive processing queues. The Windows snapshot is always read-only."""
-from collections import Counter
+from collections import Counter, deque
 from contextlib import closing
+from functools import cached_property
 import io
 import json
 import os
@@ -18,6 +19,10 @@ from .library import Library, Files
 MODELS = dict(VERSIONS, video=VIDEO_VERSION+':omni')
 STAGES = ('preview','disk','embedding','faces','caption','location','video')
 KEY = 'stage=? AND asset=? AND version=? AND model=? AND offset_ms=?'
+# Do not switch large incompatible models on every item. Short turns keep
+# other archives and enabled stages moving, including when one queue is huge.
+TURN = dict(embedding=24, faces=24, caption=24, location=24, video=4)
+LOCAL_RESULT = object()
 
 
 def flags(db):
@@ -65,6 +70,11 @@ class Gateway:
     def close(self):
         self.stream.close()
         self.socket.close()
+
+    @cached_property
+    def window(self):
+        size = self.request('status').get('window', 1)
+        return min(4, max(1, size)) if type(size) is int else 1
 
 
 def original(cfg,box,job):
@@ -117,7 +127,7 @@ def material(cfg, source, path, job):
     return pack(payload),point,more
 
 
-def dispatch(cfg, user, box, job, client, stopping):
+def dispatch(cfg, user, box, job, client, stopping, slot=0):
     stage, aid, version, model, offset = job
     source,path,before = original(cfg,box,job)
     variant = 'segment-v1' if stage=='video' else 'still-2048-v1'
@@ -142,6 +152,13 @@ def dispatch(cfg, user, box, job, client, stopping):
         after = path.stat()
         if (after.st_size,after.st_mtime_ns)!=key[-2:] or not os.path.samestat(before,after):
             raise FileNotFoundError
+        if stage == 'location' and not location:
+            # The worker returns this exact result when there is no text to embed.
+            with closing(box._open()) as db:
+                if stopping() or not enabled(db, stage):
+                    return None
+            save(box, job, dict(location=dict(geo_text=''), vector=None))
+            return LOCAL_RESULT
         blob = digest(data)
         if stage!='location':
             with closing(box._open()) as db:
@@ -152,7 +169,7 @@ def dispatch(cfg, user, box, job, client, stopping):
     with closing(box._open()) as db:
         if stopping() or not enabled(db,stage):
             return None
-    reply = client.request('start',data,stage=stage,size=len(data),location=location,
+    reply = client.request('start',data,slot=slot,stage=stage,size=len(data),location=location,
                            scope=user.archive_id,version=model,blob=blob)
     if reply['state']!='submitted':
         # In particular, an eviction between HEAD and submit is retried
@@ -169,7 +186,7 @@ def save(box, job, value, more=None, failed=False):
         changed = db.execute('UPDATE analysis SET state=?,value=? WHERE '+KEY,(state,data,*job))
         if changed.rowcount:
             import_stacks.analyzed(db, job)
-        if more is not None and not failed:
+        if changed.rowcount and more is not None and not failed:
             db.execute('INSERT OR IGNORE INTO analysis(stage,asset,version,model,offset_ms) VALUES(?,?,?,?,?)',
                        (*job[:4],more))
         db.commit()
@@ -208,11 +225,15 @@ class Controller:
         self.catalog_jobs = []
 
     def health(self):
-        if time.monotonic()-self.checked>=15:
+        if time.monotonic()-self.checked>=4:
             try:
                 with closing(Gateway(self.socket)) as client:
                     info = client.request('status')
-                    self.gpu = {k:info[k] for k in ('state','used','total','util','rate','cache_bytes','cache_limit') if k in info}
+                    self.gpu = {k:info[k] for k in ('state','used','total','rate','cache_bytes','cache_limit') if k in info}
+                    for key in ('util','cpu_util'):
+                        value = info.get(key)
+                        if type(value) is int and 0 <= value <= 100:
+                            self.gpu[key] = value
             except Exception:
                 self.gpu = dict(state='offline')
             self.checked = time.monotonic()
@@ -307,7 +328,7 @@ class Controller:
                 users.append(dict(name=user.name,unavailable=True))
         return dict(archives=users,gpu=self.health())
 
-    def next_job(self,accounts):
+    def next_job(self, accounts, *, grouped=False):
         candidates = []
         for user,box in accounts:
             if box is None or not box.database.is_file():
@@ -320,11 +341,12 @@ class Controller:
                         continue
                     self.sync(box,user.owner)
                     for stage in stages:
-                        row = db.execute("""SELECT stage,asset,version,model,offset_ms FROM analysis
-                            WHERE stage=? AND state='pending' AND model=? ORDER BY asset DESC LIMIT 1""",
-                            (stage,MODELS[stage])).fetchone()
-                        if row:
-                            candidates.append((user,box,tuple(row)))
+                        rows = db.execute("""SELECT stage,asset,version,model,offset_ms FROM analysis
+                            WHERE stage=? AND state='pending' AND model=? ORDER BY asset DESC LIMIT ?""",
+                            (stage, MODELS[stage], TURN[stage] if grouped else 1)).fetchall()
+                        if rows:
+                            jobs = [tuple(row) for row in rows]
+                            candidates.append((user, box, jobs if grouped else jobs[0]))
             except (OSError,ValueError,sqlite3.Error):
                 continue
         if candidates:
@@ -336,9 +358,10 @@ class Controller:
             self.connection.close()
             self.connection = None
 
-    def run(self, user, box, job):
-        """One confirmed result at a time. A broken channel leaves the job pending."""
-        stage = job[0]
+    def run(self, user, box, jobs):
+        """One archive and model per turn. Only durable results are acknowledged."""
+        waiting = deque(jobs if isinstance(jobs, list) else [jobs])
+        stage = waiting[0][0]
         try:
             with closing(box._open()) as db:
                 if not enabled(db,stage):
@@ -347,29 +370,52 @@ class Controller:
             if not self.connection:
                 self.connection = Gateway(self.socket)
             client = self.connection
-            try:
-                submitted = dispatch(self.cfg,user,box,job,client,lambda:self.stopping)
-            except FileNotFoundError:
-                save(box,job,None,failed=True)
-                return
-            if submitted is None:
-                return
-            more,_ = submitted
-            deadline = time.monotonic()+1800
-            while not self.stopping and time.monotonic()<deadline:
-                time.sleep(1)
-                result = client.request('poll')
+            # Decode and transfer the following input while CUDA runs. At most
+            # one video segment can wait behind the running one. No in-memory
+            # backlog of decoded footage, and only one lease and SSH stream.
+            window = min(2 if stage == 'video' else 4, getattr(client, 'window', 1))
+            free = deque(range(window))
+            pending = deque()
+            delay = 0.04
+            while not self.stopping and (waiting or pending):
+                while waiting and free and not self.stopping:
+                    with closing(box._open()) as db:
+                        if not enabled(db, stage):
+                            waiting.clear()
+                            break
+                    job = waiting.popleft()
+                    try:
+                        submitted = dispatch(self.cfg, user, box, job, client, lambda:self.stopping, slot=free[0])
+                    except FileNotFoundError:
+                        save(box, job, None, failed=True)
+                        continue
+                    if submitted is LOCAL_RESULT:
+                        self.completed(box, stage)
+                    elif submitted is not None:
+                        more, _ = submitted
+                        pending.append((free.popleft(), job, more, time.monotonic()+1800))
+                if self.stopping or not pending:
+                    return
+                slot, job, more, deadline = pending[0]
+                if time.monotonic() >= deadline:
+                    raise TimeoutError
+                result = client.request('poll', slot=slot)
                 state = result['state']
                 if state in ('done','failed'):
                     ok = state=='done'
                     save(box,job,result.get('value'),more,failed=not ok)
                     if ok:
                         self.completed(box,stage)
-                    client.request('ack',saved=ok)
-                    return
-                if state in ('gpu_unavailable','waiting_training'):
+                    if client.request('ack', saved=ok, slot=slot)['state'] != 'ok':
+                        raise ConnectionError
+                    pending.popleft()
+                    free.append(slot)
+                    delay = 0.04
+                    continue
+                if state in ('gpu_unavailable','waiting_training','retrying'):
                     raise ConnectionError
-            raise TimeoutError
+                time.sleep(delay)
+                delay = min(delay*1.6, 0.4 if stage == 'video' else 0.15)
         except Exception:
             self.disconnect()
             self.checked = -1e9

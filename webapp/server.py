@@ -549,7 +549,7 @@ def create_app(account,cfg, *, edge=None):
         while True:
             compute_wakeup.clear()
             try:
-                job = await loop.run_in_executor(panels,controller.next_job,available())
+                job = await loop.run_in_executor(panels,partial(controller.next_job,available(),grouped=True))
                 if job:
                     await loop.run_in_executor(compute,controller.run,*job)
                     continue

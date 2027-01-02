@@ -164,7 +164,10 @@ dialog#visibility:not(#viewer){width:min(540px,95vw);padding:19px;gap:11px}
 #visibilityList .excluded,#visibilityList .excluded button:last-child,#visibilityList .excluded .branch svg{color:var(--dim)}
 #dashboard{width:min(880px,96vw);padding:17px;font-size:13px;font-variant-numeric:tabular-nums}
 #activity,#archives{display:grid;gap:10px;margin-top:12px}
-#activity{grid-template-columns:repeat(auto-fit,minmax(112px,1fr));color:var(--dim)}
+#activity{grid-template-columns:repeat(12,minmax(0,1fr));color:var(--dim)}
+#activity>div{grid-column:span 3}
+#activity>div:nth-child(n+5){grid-column:span 4}
+@media(max-width:690px){#activity{gap:6px}#activity>div{grid-column:span 6}#activity>div:nth-child(n+5){padding:8px 5px;text-align:center}}
 #activity>div{display:grid;gap:3px;padding:10px;border-radius:12px;background:var(--tint)}
 #activity strong,.jobHeader b,.working{color:var(--accent)}
 #archives{grid-template-columns:repeat(auto-fit,minmax(min(343px,100%),1fr))}

@@ -501,7 +501,9 @@ function dashboard(data){
     ready:'Доступен',paused:'Доступен',disconnected:'Доступен'}[gpu.state]||'Подключение';
   const sum=k=>fmt(stages.reduce((s,j)=>s+Number(j[k]),0));
   const metric=(title,text)=>{const box=el('div');box.append(el('small',title),el('strong',text));return box};
-  $('activity').replaceChildren(metric('GPU · '+state,gpu.total?gpu.util+' %':'—'),
+  const load=v=>Number.isInteger(v)&&v>=0&&v<=100?v+' %':'—';
+  $('activity').replaceChildren(metric('GPU · '+state,load(gpu.util)),
+    metric('CPU сервера с GPU',load(gpu.cpu_util)),
     metric('Видеопамять',gpu.total?fmt(gpu.used)+' / '+fmt(gpu.total)+' МБ':'—'),
     metric('Кэш GPU',gpu.cache_limit?byteSize(gpu.cache_bytes)+' / '+byteSize(gpu.cache_limit):'—'),
     metric('В работе',sum('active')),metric('В очереди',sum('pending')),metric('За минуту',sum('recent')));
