@@ -620,6 +620,11 @@ def create_app(account,cfg, *, edge=None):
     async def lifecycle(app):
         loop = asyncio.get_running_loop()
         warm = loop.run_in_executor(views,reader.page,{})
+        # A dedicated portable server can start the text model and read the
+        # search index before anyone opens the library. Don't block HTTP startup.
+        if (os.environ.get('FOTOARCHIVE_SEARCH') == 'portable'
+                and (cfg.data_dir/'portable'/'manifest.json').is_file()):
+            warming.append(loop.run_in_executor(search, ranked.prepare_search))
         worker = asyncio.create_task(render_previews())
         gpu = asyncio.create_task(run_gpu())
         folders = asyncio.create_task(scan_media())

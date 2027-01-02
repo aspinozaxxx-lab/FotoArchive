@@ -139,3 +139,25 @@ def test_preloaded_matrix_obeys_budget_and_keeps_stable_rank(tmp_path, monkeypat
     assert isinstance(index.tables['places'].vectors,np.memmap)
     assert isinstance(index.tables['faces'].vectors,np.memmap)
     assert photo.rank(vector,None).tolist() == expected.tolist() == [0,2,1]
+    np.testing.assert_array_equal(photo.rank(vector, np.ones(3, dtype=bool)), expected)
+    assert photo.rank(vector,np.array([False,True,True])).tolist() == [2,1]
+
+
+def test_prepare_search_primes_first_sort_and_isolates_hidden_folders(unified, catalog):
+    cfg, box = unified
+    with catalog.db as db:
+        db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS docs USING fts5(body)')
+    with closing(Library(cfg)) as lib:
+        calls = []
+        search(lib, db, calls)
+        lib.prepare_search()
+        cat = lib.open()
+        assert cat._vector_members[1]
+        lib.inbox = box
+        timing = {}
+        q = dict(q='фотография', sort='newest', video_moments=False)
+        all_items = lib.page(q,timing=timing)
+        assert timing['cached'] and len(calls) == 1
+        filtered = lib.page(q, frozenset({'2003'}), timing=timing)
+        assert not timing['cached'] and filtered['total'] < all_items['total']
+        assert all(not i['folder'].startswith('2003') for i in filtered['items'])

@@ -44,7 +44,7 @@ class Matrix:
         distances = np.full(len(self.ids), np.inf, np.float32)
         for start in range(0,len(self.ids),4096):
             block = self.vectors[start:start+4096]
-            if eligible is None:
+            if eligible is None or eligible[start:start+len(block)].all():
                 distances[start:start+len(block)] = -(block @ vector)
             else:
                 selected = np.flatnonzero(eligible[start:start+len(block)])
@@ -199,17 +199,23 @@ class PortableIndex:
         scores,versions,matches,moments = {},{},{},{}
         for name,order in self._rank(vector,query,filters).items():
             table = self.tables['photos' if name=='text' else name]
-            rows = table.rows.take(order[offset:offset+limit]).to_pylist()
+            selected = order[offset:offset+limit]
+            if not len(selected):
+                continue
+            # Read just three columns for a short page. Arrow's general take()
+            # path otherwise initializes its compute machinery on the first hit.
+            ids = table.ids[selected].tolist()
+            revisions = table.rows['version'].to_numpy()[selected].tolist()
+            units = table.rows['unit_id']
             seen=set()
-            for rank,row in enumerate(rows):
-                aid = row['asset_id']
+            for rank,aid in enumerate(ids):
                 if name!='places':
-                    unit = row['unit_id']
+                    unit = units[int(selected[rank])].as_py()
                     moments.setdefault(aid,[]).append(unit)
                     matches.setdefault(aid,unit)
                 if aid not in seen:
                     scores[aid] = scores.get(aid,0.)+1/(60+offset+rank)
-                    versions[aid] = row['version']
+                    versions[aid] = revisions[rank]
                     seen.add(aid)
         if query:
             for rank,row in enumerate(self._names(query,filters,limit=limit,offset=offset)):

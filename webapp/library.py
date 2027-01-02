@@ -252,7 +252,7 @@ class Library:
         return project(stats,('metadata','total','embeddings','faces','captions','errors'))
 
     def warm_search(self):
-        """Only after sign-in, on a separate thread from directory browsing."""
+        """Run on the search thread, separately from directory browsing."""
         if self.index is None:
             self.search_index()
         if self.encoder is None:
@@ -262,7 +262,7 @@ class Library:
                 candidate = Embedder(self.cfg)
             else:
                 candidate = Embedder(self.cfg, provider='CPUExecutionProvider')
-            candidate.text('фотография')
+            self.text_vectors['фотография'] = candidate.text('фотография')
             self.encoder = candidate
 
     def text_vector(self, query):
@@ -282,6 +282,10 @@ class Library:
             from . import ranked
             ranked.order_book(self.open())
             self.index.warm_vectors()
+            # Exercise each search source and prime the version-checked ID set.
+            # Only the owner uses this Library. Other archives have their own route.
+            for sort in ('relevance', 'newest'):
+                self.page(dict(q='фотография', sort=sort, limit=1, video_moments=False))
 
     def filtered(self,data,hidden=None):
         if hidden is None:
